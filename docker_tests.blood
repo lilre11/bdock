@@ -1,0 +1,72 @@
+namespace bdock.docker
+
+fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "reads a reply's status and body" {
+    let r = parse_reply(b("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]").view_of())?
+    assert r.status == 200
+    assert !r.framed
+    assert std.text.from_utf8(r.body.clone())? == "[]"
+}
+
+test "refuses a reply with no header end" {
+    let r = try parse_reply(b("HTTP/1.0 200 OK\r\n").view_of())
+    assert r.is_err()
+}
+
+test "refuses an empty or nonsense first line" {
+    for bad in ["\r\n\r\n", " \r\n\r\n", "HTTP/1.0\r\n\r\n", "HTTP/1.0 abc x\r\n\r\n"] {
+        let r = try parse_reply(b(bad).view_of())
+        assert r.is_err()
+    }
+}
+
+test "clean-up never removes containers, networks or volumes" {
+    assert PRUNED == ["images", "build"]
+}
+
+test "reads containers" {
+    let json = """
+        [{"Id":"abc","Names":["/web"],"Image":"nginx","State":"running","Status":"Up 2 minutes","Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"IP":"::","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"PrivatePort":443,"Type":"tcp"}]},{"Id":"def","Names":["/db"],"Image":"postgres","State":"exited","Status":"Exited (0)","Ports":[]}]
+        """
+    let cs = parse_containers(b(json).view_of())?
+    assert cs.len() == 2
+    assert cs[0].name == "web"
+    assert cs[0].running()
+    assert cs[0].ports == "8080->80, 443"
+    assert cs[1].name == "db"
+    assert !cs[1].running()
+    assert cs[1].ports == ""
+}
+
+test "missing fields do not crash" {
+    let cs = parse_containers(b("""
+        [{"Names":null}]
+        """).view_of())?
+    assert cs.len() == 1
+    assert cs[0].name == ""
+}
+
+test "unwraps framed logs, even when cut short" {
+    let raw: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 3, 'h', 'i', '\n', 2, 0, 0, 0, 0, 0, 0, 9, 'n', 'o']
+    assert std.text.from_utf8(unframe(raw.view_of()))? == "hi\nno"
+}
+
+test "adds up disk use" {
+    let json = """
+        {"LayersSize":1500,"Images":[{"Size":1000},{"Size":1000}],"Containers":[{"SizeRw":5},{}],"Volumes":[{"UsageData":{"Size":7}},{"UsageData":{"Size":-1}}],"BuildCache":null}
+        """
+    let d = parse_disk(b(json).view_of())?
+    assert d.images.count == 2
+    assert d.images.bytes == 1500
+    assert d.containers.bytes == 5
+    assert d.volumes.bytes == 7
+    assert d.cache.count == 0
+}
+
+test "writes sizes the way Docker does" {
+    assert size_text(0) == "0 B"
+    assert size_text(999) == "999 B"
+    assert size_text(1500) == "1.5 kB"
+    assert size_text(2_340_000_000) == "2.3 GB"
+}

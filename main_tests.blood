@@ -1,0 +1,162 @@
+namespace bdock
+
+fn box_of(id: str, name: str, state: str) -> bdock.docker.Container {
+    bdock.docker.Container {
+        id: id.clone(), name: name.clone(), image: "nginx", state: state.clone(),
+        status: "Up 2 minutes", ports: "8080->80",
+    }
+}
+
+fn key(code: u32) -> terminal.Event { terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+fn two() -> State {
+    let s = State {}
+    let _ = update(mut s, .Listed([box_of("a1", "web", "running"), box_of("b2", "db", "exited")]))
+    s
+}
+
+test "lists containers with their details" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("1 running, 2 total")
+    assert app.contains("web")
+    assert app.contains("db")
+    assert app.contains("8080->80")
+    assert app.contains("start/stop")
+}
+
+test "shows what to do when Docker is off" {
+    let s = two()
+    let _ = update(mut s, .Offline("Docker is not running"))
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Docker is not running")
+}
+
+test "s stops a running container after a yes, and starts a stopped one at once" {
+    let s = two()
+    let _ = on_key(mut s, key('s'))
+    assert s.job is .None
+    let app = tui.TestApp.new<Msg>(100, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Stop web?")
+    let _ = on_key(mut s, key('y'))
+    assert s.ask is .None
+    assert s.job is .Some(.Act { verb, id, .. }) && verb == "stop" && id == "a1"
+    let _ = update(mut s, .Done("web: stop finished"))
+    s.job = .None
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('s'))
+    assert s.job is .Some(.Act { verb, id, .. }) && verb == "start" && id == "b2"
+}
+
+test "a second action waits for the first" {
+    let s = two()
+    let _ = on_key(mut s, key('r'))
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Act { verb, .. }) && verb == "restart"
+    s.job = .None
+    let _ = on_key(mut s, key('r'))
+    assert s.ask is .None
+    assert s.job is .None
+    assert s.note_bad
+}
+
+test "no and Escape cancel a stop, and Enter does not confirm it" {
+    let s = two()
+    let keys: [u32; 2] = ['n', terminal.KEY_ESCAPE]
+    for k in keys {
+        let _ = on_key(mut s, key('s'))
+        let _ = on_key(mut s, key(terminal.KEY_ENTER))
+        assert s.ask is .Some(_)
+        let _ = on_key(mut s, key(k))
+        assert s.ask is .None
+        assert s.job is .None
+    }
+}
+
+test "a yes acts on the container that was asked about, even if the list changed" {
+    let s = two()
+    let _ = on_key(mut s, key('s'))
+    let _ = update(mut s, .Listed([box_of("c3", "other", "running")]))
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Act { id, .. }) && id == "a1"
+}
+
+test "errors from Docker cannot carry control codes" {
+    let s = two()
+    let _ = update(mut s, .Offline("bad \u{1b}]0;title\u{7}name"))
+    assert !s.offline.contains("\u{1b}")
+    assert s.offline.contains("name")
+}
+
+test "the selection follows its container when the list changes" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Listed([box_of("c3", "new", "running"), box_of("a1", "web", "running"), box_of("b2", "db", "exited")]))
+    assert s.items[s.table.selected].id == "b2"
+}
+
+test "opens logs, ignores another container's lines, and goes back" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.screen == .Logs
+    assert s.watch is .Some(.Logs(id)) && id == "a1"
+    let _ = update(mut s, .Logged { id: "zz", lines: ["wrong"] })
+    assert s.log_lines.is_empty()
+    let _ = update(mut s, .Logged { id: "a1", lines: ["hello from web"] })
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("hello from web")
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.screen == .List
+}
+
+test "log window follows the end and stops at the start" {
+    assert log_window(100, 10, 0) == (90, 100)
+    assert log_window(100, 10, 5) == (85, 95)
+    assert log_window(100, 10, 999) == (0, 10)
+    assert log_window(3, 10, 0) == (0, 3)
+}
+
+test "clean up needs a yes" {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = on_key(mut s, key('p'))
+    assert s.ask is .Some(_)
+    assert s.job is .None
+    let app = tui.TestApp.new<Msg>(100, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Containers, networks")
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.ask is .None
+    assert s.job is .None
+    let _ = on_key(mut s, key('p'))
+    let _ = update(mut s, .Yes)
+    assert s.job is .Some(.Prune)
+}
+
+test "Enter reaches the app instead of clicking a row, and the mouse still selects" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.press(terminal.KEY_ENTER, 0) is .None
+    // Rows: title, blank, header, web, db.
+    assert app.click(5, 4) is .Some(_)
+}
+
+test "scrolled-up logs stay put when lines arrive" {
+    assert grown(["a", "b"], ["a", "b", "c"]) == 1
+    assert grown(["a", "b", "c"], ["b", "c", "d"]) == 1
+    assert grown(["a"], ["a"]) == 0
+    assert grown(["a"], ["x", "y"]) == 0
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    s.rows = 2
+    let _ = update(mut s, .Logged { id: "a1", lines: ["1", "2", "3", "4"] })
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    let _ = update(mut s, .Logged { id: "a1", lines: ["1", "2", "3", "4", "5"] })
+    // Still showing lines 2 and 3.
+    assert log_window(s.log_lines.len(), s.rows, s.log_up) == (1, 3)
+}

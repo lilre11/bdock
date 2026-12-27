@@ -1,0 +1,523 @@
+/// bdock: a small terminal client for Docker Engine.
+namespace bdock
+
+const LOG_LINES: u64 = 500
+const REFRESH_NS: u64 = 1_500_000_000
+
+/// What the refresher should keep up to date.
+pub enum Watch {
+    List
+    Logs { id: str }
+    /// Measuring disk use is slow, so it's done once per request rather than on a timer.
+    Disk
+}
+
+/// Work that can take a while, such as stopping a container (up to 10 seconds).
+pub enum Job {
+    Act { verb: str, id: str, name: str }
+    Prune
+}
+
+pub enum Msg {
+    Listed { items: Vec<bdock.docker.Container> }
+    Logged { id: str, lines: Vec<str> }
+    Measured { disk: bdock.docker.Disk }
+    Offline { why: str }
+    Done { text: str }
+    Problem { text: str }
+    Pick { at: u64 }
+    Yes
+    No
+}
+
+@derive(Copy, Eq)
+pub enum Screen { List, Logs, Disk }
+
+pub struct State {
+    pub screen: Screen = .List
+    pub items: Vec<bdock.docker.Container> = []
+    pub table: tui.kit.TableState = tui.kit.TableState.new()
+    pub loaded: bool = false
+    pub offline: str = ""
+    pub note: str = ""
+    pub note_bad: bool = false
+    pub busy: bool = false
+    pub log_id: str = ""
+    pub log_name: str = ""
+    pub log_lines: Vec<str> = []
+    /// Lines scrolled up from the end; 0 follows new output.
+    pub log_up: u64 = 0
+    pub disk: Option<bdock.docker.Disk> = .None
+    /// Work waiting for a yes. It names its container, so a changing list cannot redirect it.
+    pub ask: Option<Job> = .None
+    pub rows: u64 = 20
+    /// Work for the background tasks, sent after each event.
+    pub watch: Option<Watch> = .None
+    pub job: Option<Job> = .None
+}
+
+// ---- Drawing
+
+fn columns() -> Vec<tui.kit.TableCol> {
+    [
+        .{ title: "NAME", width: .FillWeight(3) },
+        .{ title: "IMAGE", width: .FillWeight(3) },
+        .{ title: "STATUS", width: .FillWeight(3) },
+        .{ title: "PORTS", width: .FillWeight(2) },
+    ]
+}
+
+fn draw_list(s: State, mut v: tui.View<Msg>) {
+    let quiet = v.theme().quiet.foreground
+    let ok = v.theme().ok.foreground
+    let ink = v.theme().text.foreground
+    let cols = columns()
+    if !s.loaded {
+        v.text("Loading containers...", .{ dim: true })
+        return
+    }
+    if s.items.is_empty() {
+        v.text("No containers yet. Try: docker run -d --name web -p 8080:80 nginx", .{ dim: true })
+        return
+    }
+    tui.kit.table_header(mut v, "head", cols, s.table, 1)
+    let (from, to) = s.table.visible_bounds(s.items.len(), s.rows)
+    for i in from..to {
+        let c = s.items[i]
+        let on = c.running()
+        // Not tui.kit.table_row: its rows take focus, and a focused row swallows Enter.
+        v.indexed(i) { mut v =>
+            v.row_keyed("row", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: i == s.table.selected }) { mut v =>
+                tui.kit.table_cell(mut v, terminal.sanitize(c.name), cols[0], if on { ink } else { quiet }, 0)
+                tui.kit.table_cell(mut v, terminal.sanitize(c.image), cols[1], quiet, 0)
+                tui.kit.table_cell(mut v, terminal.sanitize(c.status), cols[2], if on { ok } else { quiet }, 0)
+                tui.kit.table_cell(mut v, terminal.sanitize(c.ports), cols[3], quiet, 0)
+            }
+            v.on_click(.Pick(i))
+        }
+    }
+}
+
+/// The first and one-past-last log line to show.
+pub fn log_window(total: u64, rows: u64, up: u64) -> (u64, u64) {
+    let most = if total > rows { total - rows } else { 0 }
+    let to = total - std.num.min(up, most)
+    (if to > rows { to - rows } else { 0 }, to)
+}
+
+/// How many lines `new` adds after the end of `old`. Docker only returns the last `LOG_LINES`, so
+/// lines may also have dropped off the start.
+pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
+    for dropped in 0..old.len() {
+        let kept = old.len() - dropped
+        if kept > new.len() { continue }
+        let same = true
+        for i in 0..kept {
+            if old[dropped + i] != new[i] {
+                same = false
+                break
+            }
+        }
+        if same { return new.len() - kept }
+    }
+    0
+}
+
+fn draw_logs(s: State, mut v: tui.View<Msg>) {
+    if s.log_lines.is_empty() {
+        v.text("No output yet.", .{ dim: true })
+        return
+    }
+    let (from, to) = log_window(s.log_lines.len(), s.rows, s.log_up)
+    for i in from..to { v.text(s.log_lines[i], .{ width: .Fill }) }
+}
+
+fn draw_disk(s: State, mut v: tui.View<Msg>) {
+    let .Some(d) = s.disk else {
+        v.text("Measuring disk use...", .{ dim: true })
+        return
+    }
+    for (name, u) in [
+        ("Images", d.images), ("Containers", d.containers), ("Volumes", d.volumes), ("Build cache", d.cache),
+    ] {
+        v.row(.{ gap: 2 }) { mut v =>
+            v.text(name, .{ width: .Fixed(14) })
+            v.text("${u.count}", .{ width: .Fixed(6), align: .End, dim: true })
+            v.text(bdock.docker.size_text(u.bytes), .{ width: .Fixed(12), align: .End, bold: true })
+        }
+    }
+}
+
+fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
+
+fn hints(s: State) -> Vec<tui.kit.KeyHint> {
+    if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
+    match s.screen {
+        .List => [
+            hint("s", "start/stop"), hint("r", "restart"), hint("enter", "logs"),
+            hint("d", "disk"), hint("q", "quit"),
+        ],
+        .Logs => [hint("up/down", "scroll"), hint("end", "follow"), hint("esc", "back"), hint("q", "quit")],
+        .Disk => [hint("p", "clean up"), hint("esc", "back"), hint("q", "quit")],
+    }
+}
+
+fn title(s: State) -> str {
+    match s.screen {
+        .List => {
+            let up: u64 = 0
+            for c in s.items { if c.running() { up += 1 } }
+            "Containers  $up running, ${s.items.len()} total"
+        }
+        .Logs => if s.log_up == 0 { "Logs  ${s.log_name}  (following)" } else { "Logs  ${s.log_name}  (paused)" },
+        .Disk => "Disk use",
+    }
+}
+
+/// The title, text and yes-button of the dialog for `job`.
+fn question(job: Job) -> (str, str, str) {
+    match job {
+        .Act { verb, name, .. } => {
+            let who = terminal.sanitize(name)
+            if verb == "restart" {
+                ("Restart $who?", "It goes offline for a moment, and work it has not saved yet may be lost.", "Restart")
+            } else {
+                ("Stop $who?", "It goes offline until you start it again, and work it has not saved yet may be lost.", "Stop")
+            }
+        }
+        .Prune => (
+            "Clean up Docker?",
+            "Deletes untagged images that no container uses, and build cache. Containers, networks and volumes are kept. This cannot be undone.",
+            "Delete",
+        ),
+    }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    // Title, blank line, table header, note and key hints take the other rows.
+    let h = v.height().to_u64()
+    s.rows = if h > 8 { h - 7 } else { 1 }
+    let danger = v.theme().danger.foreground
+    let good = v.theme().ok.foreground
+    v.col(.{ width: .Fill, height: .Fill, padding: .xy(1, 0) }) { mut v =>
+        v.text(title(s), .{ bold: true })
+        v.text("")
+        v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if !s.offline.is_empty() {
+                v.text(s.offline, .{ foreground: danger, wrap: true, width: .Fill })
+            } else {
+                match s.screen {
+                    .List => draw_list(s, mut v),
+                    .Logs => draw_logs(s, mut v),
+                    .Disk => draw_disk(s, mut v),
+                }
+            }
+        }
+        v.text(s.note, .{ foreground: if s.note_bad { danger } else { good }, width: .Fill })
+        tui.kit.key_hints(mut v, "keys", hints(s))
+        if s.ask is .Some(job) {
+            let (head, body, ok) = question(job)
+            tui.kit.confirm_dialog(mut v, "confirm", head, body, .Yes, .No, .{ ok_label: ok, width: .Fixed(56) })
+        }
+    }
+}
+
+// ---- Updating
+
+fn say(mut s: State, text: str, bad: bool) {
+    s.note = terminal.sanitize(text)
+    s.note_bad = bad
+}
+
+pub fn update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Listed(items) => {
+            // Keep the same container selected when the list changes around it.
+            let id = if s.table.selected < s.items.len() { s.items[s.table.selected].id.clone() } else { "" }
+            for i in 0..items.len() { if items[i].id == id { s.table.selected = i } }
+            s.items = items
+            s.table.clamp(s.items.len(), s.rows)
+            s.loaded = true
+            s.offline = ""
+        }
+        .Logged { id, lines } => {
+            if id == s.log_id {
+                let fresh: Vec<str> = []
+                for l in lines { fresh.push(terminal.sanitize(l)) }
+                // Hold the view still while scrolled up, even though lines arrive below it.
+                if s.log_up > 0 { s.log_up += grown(s.log_lines, fresh) }
+                s.log_lines = fresh
+            }
+            s.offline = ""
+        }
+        .Measured(disk) => {
+            s.disk = .Some(disk)
+            s.offline = ""
+        }
+        .Offline(why) => s.offline = terminal.sanitize(why),
+        .Done(text) => {
+            s.busy = false
+            say(mut s, text, false)
+            // Show the effect at once instead of on the next timer.
+            s.watch = .Some(if s.screen is .Disk { .Disk } else { .List })
+            if s.screen is .Logs { s.watch = .Some(.Logs(s.log_id.clone())) }
+        }
+        .Problem(text) => {
+            s.busy = false
+            say(mut s, text, true)
+        }
+        .Pick(at) => s.table.select(at, s.items.len(), s.rows),
+        .Yes => answer_yes(mut s),
+        .No => s.ask = .None,
+    }
+    .Redraw
+}
+
+fn go(mut s: State, screen: Screen, move watch: Watch) {
+    s.screen = screen
+    s.note = ""
+    s.watch = .Some(watch)
+}
+
+/// Hands `job` to the worker and says so.
+fn begin(mut s: State, move job: Job) {
+    let doing = match job {
+        .Act { verb, name, .. } => match verb {
+            "stop" => "Stopping $name...",
+            "restart" => "Restarting $name...",
+            _ => "Starting $name...",
+        },
+        .Prune => "Cleaning up...",
+    }
+    s.busy = true
+    say(mut s, doing, false)
+    s.job = .Some(job)
+}
+
+fn answer_yes(mut s: State) {
+    if std.mem.take(mut s.ask) is .Some(job) { begin(mut s, move job) }
+}
+
+/// Starting is harmless, so it happens at once. Everything else asks first.
+fn request_job(mut s: State, move job: Job) {
+    if s.busy {
+        say(mut s, "Still working on the last action", true)
+        return
+    }
+    if job is .Act { verb, .. } && verb == "start" {
+        begin(mut s, move job)
+        return
+    }
+    s.ask = .Some(job)
+}
+
+fn act_on_selected(mut s: State, verb: str) {
+    if s.table.selected >= s.items.len() { return }
+    let c = s.items[s.table.selected]
+    let job: Job = .Act { verb: verb.clone(), id: c.id.clone(), name: c.name.clone() }
+    request_job(mut s, move job)
+}
+
+fn is_key(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
+
+pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    if s.ask is .Some(_) {
+        if is_key(ev, 'y') { answer_yes(mut s) }
+        if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, 'n') { s.ask = .None }
+        return .Redraw
+    }
+    if is_key(ev, 'q') { return .Quit }
+    if s.screen is .List {
+        if is_key(ev, 's') {
+            let on = s.table.selected < s.items.len() && s.items[s.table.selected].running()
+            act_on_selected(mut s, if on { "stop" } else { "start" })
+            return .Redraw
+        }
+        if is_key(ev, 'r') {
+            act_on_selected(mut s, "restart")
+            return .Redraw
+        }
+        if is_key(ev, 'd') {
+            s.disk = .None
+            go(mut s, .Disk, .Disk)
+            return .Redraw
+        }
+        if (is_key(ev, terminal.KEY_ENTER) || is_key(ev, 'l')) && s.table.selected < s.items.len() {
+            let c = s.items[s.table.selected]
+            let id = c.id.clone()
+            s.log_name = terminal.sanitize(c.name)
+            s.log_id = id.clone()
+            s.log_lines = []
+            s.log_up = 0
+            go(mut s, .Logs, .Logs(id))
+            return .Redraw
+        }
+        return if s.table.handle_key(ev, s.items.len(), s.rows) { .Redraw } else { .None }
+    }
+    if is_key(ev, terminal.KEY_ESCAPE) {
+        go(mut s, .List, .List)
+        return .Redraw
+    }
+    if s.screen is .Disk {
+        if is_key(ev, 'p') {
+            request_job(mut s, .Prune)
+            return .Redraw
+        }
+        return .None
+    }
+    let total = s.log_lines.len()
+    let most = if total > s.rows { total - s.rows } else { 0 }
+    let up = s.log_up
+    if is_key(ev, terminal.KEY_UP) { up += 1 }
+    if is_key(ev, terminal.KEY_PAGE_UP) { up += s.rows }
+    if is_key(ev, terminal.KEY_HOME) { up = most }
+    if is_key(ev, terminal.KEY_DOWN) { up = if up > 0 { up - 1 } else { 0 } }
+    if is_key(ev, terminal.KEY_PAGE_DOWN) { up = if up > s.rows { up - s.rows } else { 0 } }
+    if is_key(ev, terminal.KEY_END) { up = 0 }
+    s.log_up = std.num.min(up, most)
+    .Redraw
+}
+
+// ---- Background tasks
+
+/// Asks Docker for whatever the current screen shows.
+fn look(sock: str, w: Watch) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    try {
+        match w {
+            .List => .Listed(bdock.docker.containers(sock)?),
+            .Logs(id) => .Logged { id: id.clone(), lines: bdock.docker.logs(sock, id, LOG_LINES)? },
+            .Disk => .Measured(bdock.docker.disk(sock)?),
+        }
+    } catch { bdock.docker.Failed { message } => .Offline(message) }
+}
+
+fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    try {
+        match job {
+            .Act { verb, id, name } => {
+                bdock.docker.act(sock, verb, id)?
+                .Done("$name: $verb finished")
+            }
+            .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
+        }
+    } catch { bdock.docker.Failed { message } => .Problem(message) }
+}
+
+/// Waits until it's time to look again. `.None` means the app is closing.
+fn next_look(watches: std.sync.Channel<Watch>, move now: Watch) -> Option<Watch> {
+    let got = watches.recv_timeout(REFRESH_NS)
+    if got is .Ok(next) { return .Some(next.clone()) }
+    if got is .Err(.Closed) { return .None }
+    // Disk use is measured once, then waits for the next screen.
+    if now is .Disk { return (try watches.recv()).ok() }
+    .Some(now)
+}
+
+/// Keeps the current screen fresh until the app closes `watches`.
+fn refresher(
+    sock: str, watches: std.sync.Channel<Watch>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys, std.tasks.Tasks } {
+    loop (now: Watch = .List) {
+        if inbox.send(look(sock, now)) is .Err(_) { return }
+        let _ = waker.wake()
+        let .Some(next) = next_look(watches, move now) else { return }
+        continue(next)
+    }
+}
+
+fn worker(
+    sock: str, jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys } {
+    while true {
+        let job = jobs.recv() catch { _ => return }
+        if inbox.send(work(sock, job)) is .Err(_) { return }
+        let _ = waker.wake()
+    }
+}
+
+/// `bdock ls`: prints the containers and exits, for scripts and quick checks.
+fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    try {
+        for c in bdock.docker.containers(sock)? {
+            // Clean each field on its own: sanitize turns a tab into a space.
+            let name = terminal.sanitize(c.name)
+            let image = terminal.sanitize(c.image)
+            let status = terminal.sanitize(c.status)
+            std.sys.Stdio.write_out("$name\t$image\t$status\t${terminal.sanitize(c.ports)}\n")?
+        }
+        0
+    } catch {
+        bdock.docker.Failed { message } => {
+            std.sys.Stdio.eprintln(terminal.sanitize(message))
+            1
+        }
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+fn run_app(sock: str) -> u8
+    needs {
+        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+    let config = tui.RunConfig { title: "bdock" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(64)
+    defer std.sync.Channel.release(move inbox)
+    let watches = std.sync.Channel.new<Watch>(0)
+    defer std.sync.Channel.release(move watches)
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let waker = wake.waker()
+    let state = State {}
+    let status: i32 = 0
+    scope {
+        let a = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { refresher(sock, watches, inbox, waker) } }
+        let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { worker(sock, jobs, inbox, waker) } }
+        status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg =>
+                let action = update(mut s, move msg)
+                hand_over(mut s, watches, jobs)
+                action
+            },
+            { mut s, ev, _ =>
+                let action = on_key(mut s, ev)
+                hand_over(mut s, watches, jobs)
+                action
+            },
+        )
+        // Leave now: a background task may be waiting on a slow or stuck Docker, and joining it would
+        // keep the window open. Docker finishes any stop or restart it has already received.
+        std.os.exit(if status == 0 { 0 } else { 1 })
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(watches)
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+/// Passes new work from the screen to the background tasks.
+fn hand_over(mut s: State, watches: std.sync.Channel<Watch>, jobs: std.sync.Channel<Job>) {
+    if std.mem.take(mut s.watch) is .Some(w) { let _ = watches.try_send(move w) }
+    if std.mem.take(mut s.job) is .Some(j) { let _ = jobs.try_send(move j) }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let args = std.os.args()
+        let sock = std.sys.Env.var("BDOCK_SOCKET") ?? bdock.docker.SOCKET
+        if args.is_empty() { return run_app(sock) }
+        if args.len() == 1 && args[0] == "ls" { return print_list(sock) }
+        std.sys.Stdio.eprintln("usage: bdock        open the app\n       bdock ls     print the containers")
+        2
+    }
+}
