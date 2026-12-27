@@ -54,6 +54,9 @@ install_bdock() {
     echo "Installed ~/.local/bin/bdock"
 }
 
+# Whether setting $1 is -1 in file $2.
+never_idles() { grep -qiE "^[[:space:]]*$1[[:space:]]*=[[:space:]]*-1[[:space:]]*\$" "$2"; }
+
 # By default Windows shuts Ubuntu down about 15 seconds after its last window closes, and every
 # container stops with it.
 keep_running() {
@@ -64,14 +67,14 @@ keep_running() {
         [ -n "$home" ] || { echo "Skipped the keep-running setting: this does not look like WSL."; return; }
         file="$(wslpath "$home")/.wslconfig"
     fi
-    if [ -f "$file" ] && grep -qi '^[[:space:]]*instanceIdleTimeout' "$file"; then
+    if [ -f "$file" ] && never_idles instanceIdleTimeout "$file" && never_idles vmIdleTimeout "$file"; then
         echo "The keep-running setting is already in $file"
         return
     fi
     if [ -f "$file" ]; then
         echo "You already have $file, so this script leaves it alone."
-        echo "To keep containers running with no window open, add instanceIdleTimeout=-1 under [general]"
-        echo "and vmIdleTimeout=-1 under [wsl2]."
+        echo "To keep containers running with no window open, make sure it has instanceIdleTimeout=-1"
+        echo "under [general] and vmIdleTimeout=-1 under [wsl2]."
         return
     fi
     echo

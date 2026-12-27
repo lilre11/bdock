@@ -64,6 +64,11 @@ test "adds up disk use" {
     assert d.cache.count == 0
 }
 
+test "a clean-up that fails part way says what it already removed" {
+    assert partly_freed(0, "boom") == "boom"
+    assert partly_freed(5_000_000_000, "boom") == "Freed 5.0 GB, then clean-up failed: boom"
+}
+
 test "writes sizes the way Docker does" {
     assert size_text(0) == "0 B"
     assert size_text(999) == "999 B"

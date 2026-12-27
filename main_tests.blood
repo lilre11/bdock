@@ -51,6 +51,45 @@ test "s stops a running container after a yes, and starts a stopped one at once"
     assert s.job is .Some(.Act { verb, id, .. }) && verb == "start" && id == "b2"
 }
 
+test "s stops a crash-looping or paused container instead of starting it" {
+    for state in ["restarting", "paused"] {
+        let s = State {}
+        let _ = update(mut s, .Listed([box_of("a1", "web", state)]))
+        let _ = on_key(mut s, key('s'))
+        assert s.job is .None
+        let _ = on_key(mut s, key('y'))
+        assert s.job is .Some(.Act { verb, .. }) && verb == "stop"
+    }
+}
+
+test "opening the disk screen asks for one measurement and parks the refresher" {
+    let watches = std.sync.Channel.new<Watch>(0)
+    defer std.sync.Channel.release(move watches)
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let measures = std.sync.Channel.new<bool>(0)
+    defer std.sync.Channel.release(move measures)
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    hand_over(mut s, watches, jobs, measures)
+    assert watches.try_recv() is .Ok(.Disk)
+    assert measures.try_recv() is .Ok(_)
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    hand_over(mut s, watches, jobs, measures)
+    assert watches.try_recv() is .Ok(.List)
+    assert measures.try_recv() is .Err(_)
+}
+
+test "a late disk error stays off the list, and a late list keeps the disk error" {
+    let s = two()
+    let _ = update(mut s, .Unmeasured("df failed"))
+    assert s.offline == ""
+    let _ = on_key(mut s, key('d'))
+    let _ = update(mut s, .Unmeasured("df failed"))
+    let _ = update(mut s, .Listed([box_of("a1", "web", "running")]))
+    assert s.offline == "df failed"
+}
+
 test "a second action waits for the first" {
     let s = two()
     let _ = on_key(mut s, key('r'))
@@ -159,4 +198,45 @@ test "scrolled-up logs stay put when lines arrive" {
     let _ = update(mut s, .Logged { id: "a1", lines: ["1", "2", "3", "4", "5"] })
     // Still showing lines 2 and 3.
     assert log_window(s.log_lines.len(), s.rows, s.log_up) == (1, 3)
+}
+
+test "long log lines scroll sideways, but not past their end" {
+    assert skip_columns("abcdef", 2) == "cdef"
+    assert skip_columns("abc", 9) == ""
+    assert skip_columns("日本x", 2) == "本x"
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    s.cols = 10
+    let _ = update(mut s, .Logged { id: "a1", lines: ["0123456789abcdEND", "short"] })
+    for _ in 0..5 { let _ = on_key(mut s, key(terminal.KEY_RIGHT)) }
+    assert s.log_left == 7
+    assert skip_columns(s.log_lines[0], s.log_left) == "789abcdEND"
+    for _ in 0..5 { let _ = on_key(mut s, key(terminal.KEY_LEFT)) }
+    assert s.log_left == 0
+}
+
+test "q during a clean-up needs a second q, and other work does not" {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = on_key(mut s, key('p'))
+    let _ = on_key(mut s, key('y'))
+    assert !(on_key(mut s, key('q')) is .Quit)
+    assert s.note.contains("Still cleaning up")
+    // Any other key withdraws the first q.
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !(on_key(mut s, key('q')) is .Quit)
+    assert on_key(mut s, key('q')) is .Quit
+    let _ = update(mut s, .Done("Freed 0 B"))
+    let _ = on_key(mut s, key('r'))
+    let _ = on_key(mut s, key('y'))
+    assert s.busy
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "a failed clean-up measures disk use again" {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    s.watch = .None
+    let _ = update(mut s, .Problem("build prune failed"))
+    assert s.watch is .Some(.Disk)
 }

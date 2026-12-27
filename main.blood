@@ -8,7 +8,7 @@ const REFRESH_NS: u64 = 1_500_000_000
 pub enum Watch {
     List
     Logs { id: str }
-    /// Measuring disk use is slow, so it's done once per request rather than on a timer.
+    /// Nothing to refresh: `measurer` measures disk use once per request, because it is slow.
     Disk
 }
 
@@ -22,6 +22,7 @@ pub enum Msg {
     Listed { items: Vec<bdock.docker.Container> }
     Logged { id: str, lines: Vec<str> }
     Measured { disk: bdock.docker.Disk }
+    Unmeasured { why: str }
     Offline { why: str }
     Done { text: str }
     Problem { text: str }
@@ -42,15 +43,22 @@ pub struct State {
     pub note: str = ""
     pub note_bad: bool = false
     pub busy: bool = false
+    /// The running job is a clean-up, which quitting would cut short.
+    pub cleaning: bool = false
+    /// `q` was just pressed during a clean-up; a second one quits.
+    pub quit_asked: bool = false
     pub log_id: str = ""
     pub log_name: str = ""
     pub log_lines: Vec<str> = []
     /// Lines scrolled up from the end; 0 follows new output.
     pub log_up: u64 = 0
+    /// Columns scrolled right, to read long lines.
+    pub log_left: u64 = 0
     pub disk: Option<bdock.docker.Disk> = .None
     /// Work waiting for a yes. It names its container, so a changing list cannot redirect it.
     pub ask: Option<Job> = .None
     pub rows: u64 = 20
+    pub cols: u64 = 78
     /// Work for the background tasks, sent after each event.
     pub watch: Option<Watch> = .None
     pub job: Option<Job> = .None
@@ -123,13 +131,32 @@ pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
     0
 }
 
+/// `line` without its first `cols` columns.
+pub fn skip_columns(line: str, cols: u64) -> str {
+    let at: u64 = 0
+    let gone: u64 = 0
+    while at < line.len() && gone < cols {
+        let next = std.text.next_grapheme(line, at)
+        gone += std.text.str_width(line[at..next])
+        at = next
+    }
+    line[at..line.len()].clone()
+}
+
+/// How far right the logs can scroll: just enough to show the end of the longest line.
+fn most_left(s: State) -> u64 {
+    let widest: u64 = 0
+    for l in s.log_lines { widest = std.num.max(widest, std.text.str_width(l)) }
+    if widest > s.cols { widest - s.cols } else { 0 }
+}
+
 fn draw_logs(s: State, mut v: tui.View<Msg>) {
     if s.log_lines.is_empty() {
         v.text("No output yet.", .{ dim: true })
         return
     }
     let (from, to) = log_window(s.log_lines.len(), s.rows, s.log_up)
-    for i in from..to { v.text(s.log_lines[i], .{ width: .Fill }) }
+    for i in from..to { v.text(skip_columns(s.log_lines[i], s.log_left), .{ width: .Fill }) }
 }
 
 fn draw_disk(s: State, mut v: tui.View<Msg>) {
@@ -157,7 +184,7 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
             hint("s", "start/stop"), hint("r", "restart"), hint("enter", "logs"),
             hint("d", "disk"), hint("q", "quit"),
         ],
-        .Logs => [hint("up/down", "scroll"), hint("end", "follow"), hint("esc", "back"), hint("q", "quit")],
+        .Logs => [hint("arrows", "scroll"), hint("end", "follow"), hint("esc", "back"), hint("q", "quit")],
         .Disk => [hint("p", "clean up"), hint("esc", "back"), hint("q", "quit")],
     }
 }
@@ -197,6 +224,9 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     // Title, blank line, table header, note and key hints take the other rows.
     let h = v.height().to_u64()
     s.rows = if h > 8 { h - 7 } else { 1 }
+    // One column of padding on each side.
+    let w = v.width().to_u64()
+    s.cols = if w > 2 { w - 2 } else { 1 }
     let danger = v.theme().danger.foreground
     let good = v.theme().ok.foreground
     v.col(.{ width: .Fill, height: .Fill, padding: .xy(1, 0) }) { mut v =>
@@ -238,7 +268,7 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             s.items = items
             s.table.clamp(s.items.len(), s.rows)
             s.loaded = true
-            s.offline = ""
+            if s.screen != .Disk { s.offline = "" }
         }
         .Logged { id, lines } => {
             if id == s.log_id {
@@ -247,16 +277,21 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
                 // Hold the view still while scrolled up, even though lines arrive below it.
                 if s.log_up > 0 { s.log_up += grown(s.log_lines, fresh) }
                 s.log_lines = fresh
+                s.log_left = std.num.min(s.log_left, most_left(s))
             }
-            s.offline = ""
+            if s.screen != .Disk { s.offline = "" }
         }
         .Measured(disk) => {
             s.disk = .Some(disk)
-            s.offline = ""
+            if s.screen is .Disk { s.offline = "" }
         }
-        .Offline(why) => s.offline = terminal.sanitize(why),
+        // A measurement can end after its screen has closed, and a refresh after the disk screen has
+        // opened. Neither may change the message on the other's screen.
+        .Unmeasured(why) => if s.screen is .Disk { s.offline = terminal.sanitize(why) },
+        .Offline(why) => if s.screen != .Disk { s.offline = terminal.sanitize(why) },
         .Done(text) => {
             s.busy = false
+            s.cleaning = false
             say(mut s, text, false)
             // Show the effect at once instead of on the next timer.
             s.watch = .Some(if s.screen is .Disk { .Disk } else { .List })
@@ -264,7 +299,10 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
         }
         .Problem(text) => {
             s.busy = false
+            s.cleaning = false
             say(mut s, text, true)
+            // A clean-up that failed part way still changed the numbers.
+            if s.screen is .Disk { s.watch = .Some(.Disk) }
         }
         .Pick(at) => s.table.select(at, s.items.len(), s.rows),
         .Yes => answer_yes(mut s),
@@ -290,6 +328,7 @@ fn begin(mut s: State, move job: Job) {
         .Prune => "Cleaning up...",
     }
     s.busy = true
+    s.cleaning = job is .Prune
     say(mut s, doing, false)
     s.job = .Some(job)
 }
@@ -326,10 +365,20 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, 'n') { s.ask = .None }
         return .Redraw
     }
-    if is_key(ev, 'q') { return .Quit }
+    let sure = s.quit_asked
+    s.quit_asked = false
+    if is_key(ev, 'q') {
+        // Unlike a stop or restart, a clean-up needs bdock to stay: it sends more than one request.
+        if s.cleaning && !sure {
+            s.quit_asked = true
+            say(mut s, "Still cleaning up. Press q again to quit without finishing", true)
+            return .Redraw
+        }
+        return .Quit
+    }
     if s.screen is .List {
         if is_key(ev, 's') {
-            let on = s.table.selected < s.items.len() && s.items[s.table.selected].running()
+            let on = s.table.selected < s.items.len() && s.items[s.table.selected].can_stop()
             act_on_selected(mut s, if on { "stop" } else { "start" })
             return .Redraw
         }
@@ -349,6 +398,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             s.log_id = id.clone()
             s.log_lines = []
             s.log_up = 0
+            s.log_left = 0
             go(mut s, .Logs, .Logs(id))
             return .Redraw
         }
@@ -375,20 +425,29 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     if is_key(ev, terminal.KEY_PAGE_DOWN) { up = if up > s.rows { up - s.rows } else { 0 } }
     if is_key(ev, terminal.KEY_END) { up = 0 }
     s.log_up = std.num.min(up, most)
+    let left = s.log_left
+    let step = s.cols / 2 + 1
+    if is_key(ev, terminal.KEY_RIGHT) { left += step }
+    if is_key(ev, terminal.KEY_LEFT) { left = if left > step { left - step } else { 0 } }
+    s.log_left = std.num.min(left, most_left(s))
     .Redraw
 }
 
 // ---- Background tasks
 
-/// Asks Docker for whatever the current screen shows.
-fn look(sock: str, w: Watch) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+/// Asks Docker for whatever the current screen shows. `.None` means there is nothing to refresh.
+fn look(sock: str, w: Watch) -> Option<Msg> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     try {
         match w {
-            .List => .Listed(bdock.docker.containers(sock)?),
-            .Logs(id) => .Logged { id: id.clone(), lines: bdock.docker.logs(sock, id, LOG_LINES)? },
-            .Disk => .Measured(bdock.docker.disk(sock)?),
+            .List => .Some(.Listed(bdock.docker.containers(sock)?)),
+            .Logs(id) => .Some(.Logged { id: id.clone(), lines: bdock.docker.logs(sock, id, LOG_LINES)? }),
+            .Disk => .None,
         }
-    } catch { bdock.docker.Failed { message } => .Offline(message) }
+    } catch { bdock.docker.Failed { message } => .Some(.Offline(message)) }
+}
+
+fn measure(sock: str) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    try { .Measured(bdock.docker.disk(sock)?) } catch { bdock.docker.Failed { message } => .Unmeasured(message) }
 }
 
 fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
@@ -408,7 +467,7 @@ fn next_look(watches: std.sync.Channel<Watch>, move now: Watch) -> Option<Watch>
     let got = watches.recv_timeout(REFRESH_NS)
     if got is .Ok(next) { return .Some(next.clone()) }
     if got is .Err(.Closed) { return .None }
-    // Disk use is measured once, then waits for the next screen.
+    // The disk screen has nothing to refresh, so wait for the next screen.
     if now is .Disk { return (try watches.recv()).ok() }
     .Some(now)
 }
@@ -418,8 +477,10 @@ fn refresher(
     sock: str, watches: std.sync.Channel<Watch>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
 ) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys, std.tasks.Tasks } {
     loop (now: Watch = .List) {
-        if inbox.send(look(sock, now)) is .Err(_) { return }
-        let _ = waker.wake()
+        if look(sock, now) is .Some(msg) {
+            if inbox.send(move msg) is .Err(_) { return }
+            let _ = waker.wake()
+        }
         let .Some(next) = next_look(watches, move now) else { return }
         continue(next)
     }
@@ -431,6 +492,20 @@ fn worker(
     while true {
         let job = jobs.recv() catch { _ => return }
         if inbox.send(work(sock, job)) is .Err(_) { return }
+        let _ = waker.wake()
+    }
+}
+
+/// Measures disk use on request. It has its own task because Docker can take minutes, and the list
+/// must stay fresh meanwhile.
+fn measurer(
+    sock: str, measures: std.sync.Channel<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys } {
+    while true {
+        let _ = measures.recv() catch { _ => return }
+        // One new measurement answers every request that is already waiting.
+        while measures.try_recv() is .Ok(_) {}
+        if inbox.send(measure(sock)) is .Err(_) { return }
         let _ = waker.wake()
     }
 }
@@ -470,23 +545,26 @@ fn run_app(sock: str) -> u8
     defer std.sync.Channel.release(move watches)
     let jobs = std.sync.Channel.new<Job>(0)
     defer std.sync.Channel.release(move jobs)
+    let measures = std.sync.Channel.new<bool>(0)
+    defer std.sync.Channel.release(move measures)
     let waker = wake.waker()
     let state = State {}
     let status: i32 = 0
     scope {
         let a = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { refresher(sock, watches, inbox, waker) } }
         let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { worker(sock, jobs, inbox, waker) } }
+        let c = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { measurer(sock, measures, inbox, waker) } }
         status = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
             { mut s, move msg =>
                 let action = update(mut s, move msg)
-                hand_over(mut s, watches, jobs)
+                hand_over(mut s, watches, jobs, measures)
                 action
             },
             { mut s, ev, _ =>
                 let action = on_key(mut s, ev)
-                hand_over(mut s, watches, jobs)
+                hand_over(mut s, watches, jobs, measures)
                 action
             },
         )
@@ -496,15 +574,22 @@ fn run_app(sock: str) -> u8
         std.sync.Channel.close(inbox)
         std.sync.Channel.close(watches)
         std.sync.Channel.close(jobs)
+        std.sync.Channel.close(measures)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
     }
     if status == 0 { 0 } else { 1 }
 }
 
 /// Passes new work from the screen to the background tasks.
-fn hand_over(mut s: State, watches: std.sync.Channel<Watch>, jobs: std.sync.Channel<Job>) {
-    if std.mem.take(mut s.watch) is .Some(w) { let _ = watches.try_send(move w) }
+fn hand_over(
+    mut s: State, watches: std.sync.Channel<Watch>, jobs: std.sync.Channel<Job>, measures: std.sync.Channel<bool>,
+) {
+    if std.mem.take(mut s.watch) is .Some(w) {
+        if w is .Disk { let _ = measures.try_send(true) }
+        let _ = watches.try_send(move w)
+    }
     if std.mem.take(mut s.job) is .Some(j) { let _ = jobs.try_send(move j) }
 }
 
