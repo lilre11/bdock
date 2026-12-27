@@ -137,6 +137,35 @@ test "the selection follows its container when the list changes" {
     assert s.items[s.table.selected].id == "b2"
 }
 
+test "when the selected container goes, keys do nothing until another is chosen" {
+    let s = two()
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited")]))
+    let keys: [u32; 3] = ['s', 'r', terminal.KEY_ENTER]
+    for k in keys {
+        let _ = on_key(mut s, key(k))
+        assert s.job is .None
+        assert s.ask is .None
+        assert s.screen == .List
+        assert s.note.contains("gone")
+    }
+    // A later refresh must not choose one either.
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited"), box_of("c3", "new", "exited")]))
+    let _ = on_key(mut s, key('s'))
+    assert s.job is .None
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('s'))
+    assert s.job is .Some(.Act { verb, id, .. }) && verb == "start" && id == "b2"
+}
+
+test "a click or an emptied list ends the lost selection" {
+    let s = two()
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited")]))
+    let _ = update(mut s, .Pick(0))
+    assert !s.lost
+    let _ = update(mut s, .Listed([]))
+    assert !s.lost
+}
+
 test "opens logs, ignores another container's lines, and goes back" {
     let s = two()
     let _ = on_key(mut s, key(terminal.KEY_ENTER))
@@ -189,7 +218,7 @@ test "scrolled-up logs stay put when lines arrive" {
     assert grown(["a", "b"], ["a", "b", "c"]) == 1
     assert grown(["a", "b", "c"], ["b", "c", "d"]) == 1
     assert grown(["a"], ["a"]) == 0
-    assert grown(["a"], ["x", "y"]) == 0
+    assert grown(["a"], ["x", "y"]) == 2
     let s = two()
     let _ = on_key(mut s, key(terminal.KEY_ENTER))
     s.rows = 2
@@ -197,6 +226,11 @@ test "scrolled-up logs stay put when lines arrive" {
     let _ = on_key(mut s, key(terminal.KEY_UP))
     let _ = update(mut s, .Logged { id: "a1", lines: ["1", "2", "3", "4", "5"] })
     // Still showing lines 2 and 3.
+    assert log_window(s.log_lines.len(), s.rows, s.log_up) == (1, 3)
+    // Every line it knew has dropped off, so it shows the oldest ones left, and Down moves at once.
+    let _ = update(mut s, .Logged { id: "a1", lines: ["6", "7", "8", "9", "10"] })
+    assert log_window(s.log_lines.len(), s.rows, s.log_up) == (0, 2)
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
     assert log_window(s.log_lines.len(), s.rows, s.log_up) == (1, 3)
 }
 
