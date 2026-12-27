@@ -42,7 +42,7 @@ Type `bdock` to open the app, or `bdock ls` to print the containers and exit.
 | Up, Down | Choose a container |
 | `s` | Start it, or stop it after asking |
 | `r` | Restart it, after asking |
-| Enter | Follow its logs. Up and Down scroll, End follows again |
+| Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `d` | Show disk use. Then `p` cleans up, after asking |
 | Esc, `q` | Go back, quit |
 

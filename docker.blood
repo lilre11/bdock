@@ -51,6 +51,12 @@ pub struct Reply {
 
 pub fn Container.running(c: Container) -> bool { c.state == "running" }
 
+/// Whether there is something to stop. A container in a crash loop is "restarting" between tries, and
+/// Docker answers a start for it with "already started", so only a stop ends the loop.
+pub fn Container.can_stop(c: Container) -> bool {
+    c.running() || c.state == "restarting" || c.state == "paused"
+}
+
 // ---- Transport
 
 fn connect_help(sock: str, kind: std.sys.IoKind) -> str {
@@ -261,12 +267,19 @@ pub fn disk(sock: str) -> Disk needs { std.sys.Unix, std.sys.Net, std.sys.Clock 
 /// data, and it cannot start again once its network is gone, so both stay. So do volumes.
 pub const PRUNED: [str; 2] = ["images", "build"]
 
+/// Says what a clean-up that failed part way has already removed, since that cannot be undone.
+pub fn partly_freed(freed: u64, why: str) -> str {
+    if freed == 0 { why.clone() } else { "Freed ${size_text(freed)}, then clean-up failed: $why" }
+}
+
 /// Removes everything in `PRUNED` and returns the bytes freed.
 pub fn prune(sock: str) -> u64 needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
     let freed: u64 = 0
     for what in PRUNED {
-        let r = request(sock, "POST", "/$what/prune", 0)?
-        freed += number_at(parse_body(r.body.view_of())?, "SpaceReclaimed")
+        try {
+            let r = request(sock, "POST", "/$what/prune", 0)?
+            freed += number_at(parse_body(r.body.view_of())?, "SpaceReclaimed")
+        } catch { Failed { message } => fail Failed { message: partly_freed(freed, message) } }
     }
     freed
 }
