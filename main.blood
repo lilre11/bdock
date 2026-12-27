@@ -38,6 +38,9 @@ pub struct State {
     pub screen: Screen = .List
     pub items: Vec<bdock.docker.Container> = []
     pub table: tui.kit.TableState = tui.kit.TableState.new()
+    /// The selected container has gone. Nothing is selected until the user chooses again, so a key
+    /// meant for it cannot act on the container that took its row.
+    pub lost: bool = false
     pub loaded: bool = false
     pub offline: str = ""
     pub note: str = ""
@@ -95,7 +98,7 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
         let on = c.running()
         // Not tui.kit.table_row: its rows take focus, and a focused row swallows Enter.
         v.indexed(i) { mut v =>
-            v.row_keyed("row", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: i == s.table.selected }) { mut v =>
+            v.row_keyed("row", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: !s.lost && i == s.table.selected }) { mut v =>
                 tui.kit.table_cell(mut v, terminal.sanitize(c.name), cols[0], if on { ink } else { quiet }, 0)
                 tui.kit.table_cell(mut v, terminal.sanitize(c.image), cols[1], quiet, 0)
                 tui.kit.table_cell(mut v, terminal.sanitize(c.status), cols[2], if on { ok } else { quiet }, 0)
@@ -114,7 +117,7 @@ pub fn log_window(total: u64, rows: u64, up: u64) -> (u64, u64) {
 }
 
 /// How many lines `new` adds after the end of `old`. Docker only returns the last `LOG_LINES`, so
-/// lines may also have dropped off the start.
+/// lines may also have dropped off the start. When none of `old` is left, every line is new.
 pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
     for dropped in 0..old.len() {
         let kept = old.len() - dropped
@@ -128,7 +131,7 @@ pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
         }
         if same { return new.len() - kept }
     }
-    0
+    new.len()
 }
 
 /// `line` without its first `cols` columns.
@@ -263,8 +266,17 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
     match move msg {
         .Listed(items) => {
             // Keep the same container selected when the list changes around it.
-            let id = if s.table.selected < s.items.len() { s.items[s.table.selected].id.clone() } else { "" }
-            for i in 0..items.len() { if items[i].id == id { s.table.selected = i } }
+            if !s.lost && s.table.selected < s.items.len() {
+                let id = s.items[s.table.selected].id.clone()
+                s.lost = true
+                for i in 0..items.len() {
+                    if items[i].id == id {
+                        s.table.selected = i
+                        s.lost = false
+                    }
+                }
+            }
+            if items.is_empty() { s.lost = false }
             s.items = items
             s.table.clamp(s.items.len(), s.rows)
             s.loaded = true
@@ -275,7 +287,10 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
                 let fresh: Vec<str> = []
                 for l in lines { fresh.push(terminal.sanitize(l)) }
                 // Hold the view still while scrolled up, even though lines arrive below it.
-                if s.log_up > 0 { s.log_up += grown(s.log_lines, fresh) }
+                if s.log_up > 0 {
+                    let most = if fresh.len() > s.rows { fresh.len() - s.rows } else { 0 }
+                    s.log_up = std.num.min(s.log_up + grown(s.log_lines, fresh), most)
+                }
                 s.log_lines = fresh
                 s.log_left = std.num.min(s.log_left, most_left(s))
             }
@@ -304,7 +319,10 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             // A clean-up that failed part way still changed the numbers.
             if s.screen is .Disk { s.watch = .Some(.Disk) }
         }
-        .Pick(at) => s.table.select(at, s.items.len(), s.rows),
+        .Pick(at) => {
+            s.lost = false
+            s.table.select(at, s.items.len(), s.rows)
+        }
         .Yes => answer_yes(mut s),
         .No => s.ask = .None,
     }
@@ -377,6 +395,18 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         return .Quit
     }
     if s.screen is .List {
+        if s.lost {
+            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) {
+                say(mut s, "That container is gone. Press Up or Down to choose another", true)
+                return .Redraw
+            }
+            // The first press only brings the selection back, so the user sees where it is.
+            if is_key(ev, terminal.KEY_UP) || is_key(ev, terminal.KEY_DOWN) || is_key(ev, 'k') || is_key(ev, 'j') {
+                s.lost = false
+                s.note = ""
+                return .Redraw
+            }
+        }
         if is_key(ev, 's') {
             let on = s.table.selected < s.items.len() && s.items[s.table.selected].can_stop()
             act_on_selected(mut s, if on { "stop" } else { "start" })
@@ -402,7 +432,11 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             go(mut s, .Logs, .Logs(id))
             return .Redraw
         }
-        return if s.table.handle_key(ev, s.items.len(), s.rows) { .Redraw } else { .None }
+        if s.table.handle_key(ev, s.items.len(), s.rows) {
+            s.lost = false
+            return .Redraw
+        }
+        return .None
     }
     if is_key(ev, terminal.KEY_ESCAPE) {
         go(mut s, .List, .List)
