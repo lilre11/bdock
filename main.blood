@@ -18,10 +18,18 @@ pub enum Job {
     Prune
 }
 
+/// A container to open a shell in. Like `Job`, it names its container, so a changing list cannot
+/// redirect it.
+pub struct Shell {
+    pub id: str
+    pub name: str
+}
+
 pub enum Msg {
     Listed { items: Vec<bdock.docker.Container> }
     Logged { id: str, lines: Vec<str> }
     Measured { disk: bdock.docker.Disk }
+    Loaded { loads: Vec<Load> }
     Unmeasured { why: str }
     Offline { why: str }
     Done { text: str }
@@ -29,6 +37,30 @@ pub enum Msg {
     Pick { at: u64 }
     Yes
     No
+}
+
+/// How busy a running container is, for the CPU and MEM columns.
+pub struct Load {
+    pub id: str
+    /// Tenths of a percent of one core; `.None` until there are two readings to compare.
+    pub cpu: Option<u64>
+    pub memory: u64
+}
+
+/// One `Load` per new reading, its CPU use measured against the previous reading of the same container.
+pub fn loads(before: Vec<bdock.docker.Sample>, after: Vec<bdock.docker.Sample>) -> Vec<Load> {
+    let out: Vec<Load> = []
+    for a in after {
+        let cpu: Option<u64> = .None
+        for b in before {
+            if b.id == a.id {
+                cpu = bdock.docker.cpu_tenths(b, a)
+                break
+            }
+        }
+        out.push(Load { id: a.id.clone(), cpu, memory: a.memory })
+    }
+    out
 }
 
 @derive(Copy, Eq)
@@ -42,6 +74,8 @@ pub struct State {
     /// meant for it cannot act on the container that took its row.
     pub lost: bool = false
     pub loaded: bool = false
+    /// The latest CPU and memory readings of the running containers.
+    pub loads: Vec<Load> = []
     pub offline: str = ""
     pub note: str = ""
     pub note_bad: bool = false
@@ -65,24 +99,57 @@ pub struct State {
     /// Work for the background tasks, sent after each event.
     pub watch: Option<Watch> = .None
     pub job: Option<Job> = .None
+    /// A shell to open once the screen has closed.
+    pub shell: Option<Shell> = .None
 }
 
 // ---- Drawing
 
-fn columns() -> Vec<tui.kit.TableCol> {
-    [
-        .{ title: "NAME", width: .FillWeight(3) },
-        .{ title: "IMAGE", width: .FillWeight(3) },
-        .{ title: "STATUS", width: .FillWeight(3) },
-        .{ title: "PORTS", width: .FillWeight(2) },
-    ]
+fn columns(with_project: bool, with_load: bool) -> Vec<tui.kit.TableCol> {
+    let cols: Vec<tui.kit.TableCol> = []
+    if with_project { cols.push(.{ title: "PROJECT", width: .FillWeight(2) }) }
+    cols.push(.{ title: "NAME", width: .FillWeight(3) })
+    cols.push(.{ title: "IMAGE", width: .FillWeight(3) })
+    cols.push(.{ title: "STATUS", width: .FillWeight(3) })
+    cols.push(.{ title: "PORTS", width: .FillWeight(2) })
+    if with_load {
+        cols.push(.{ title: "CPU", width: .FillWeight(1) })
+        cols.push(.{ title: "MEM", width: .FillWeight(2) })
+    }
+    cols
+}
+
+/// The CPU and MEM cells for `c`: empty when it is not running or has no reading yet.
+fn load_cells(loads: Vec<Load>, c: bdock.docker.Container) -> (str, str) {
+    if !c.running() { return ("", "") }
+    for l in loads {
+        if l.id == c.id {
+            let cpu = if l.cpu is .Some(t) { bdock.docker.cpu_text(t) } else { "" }
+            return (cpu, bdock.docker.size_text(l.memory))
+        }
+    }
+    ("", "")
+}
+
+/// Whether any container belongs to a Compose project, which earns the PROJECT column.
+fn has_projects(items: Vec<bdock.docker.Container>) -> bool {
+    for c in items { if !c.project.is_empty() { return true } }
+    false
+}
+
+/// Untrusted text for one cell or one line: like terminal.sanitize, but a newline becomes a space
+/// too. Labels can hold any text, and a newline would split a `bdock ls` line in two.
+fn one_line(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut out, s, false)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 fn draw_list(s: State, mut v: tui.View<Msg>) {
     let quiet = v.theme().quiet.foreground
     let ok = v.theme().ok.foreground
     let ink = v.theme().text.foreground
-    let cols = columns()
     if !s.loaded {
         v.text("Loading containers...", .{ dim: true })
         return
@@ -91,18 +158,36 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
         v.text("No containers yet. Try: docker run -d --name web -p 8080:80 nginx", .{ dim: true })
         return
     }
+    let grouping = has_projects(s.items)
+    let running = false
+    for c in s.items { if c.running() { running = true } }
+    let with_load = running && !s.loads.is_empty()
+    let cols = columns(grouping, with_load)
+    // With grouping, the PROJECT column comes first and the others move one to the right.
+    let k: u64 = if grouping { 1 } else { 0 }
     tui.kit.table_header(mut v, "head", cols, s.table, 1)
     let (from, to) = s.table.visible_bounds(s.items.len(), s.rows)
     for i in from..to {
         let c = s.items[i]
         let on = c.running()
+        // The project is named once per group, and again on the top row so a scrolled list says
+        // whose containers it shows.
+        let first = i == from || s.items[i - 1].project != c.project
         // Not tui.kit.table_row: its rows take focus, and a focused row swallows Enter.
         v.indexed(i) { mut v =>
             v.row_keyed("row", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: !s.lost && i == s.table.selected }) { mut v =>
-                tui.kit.table_cell(mut v, terminal.sanitize(c.name), cols[0], if on { ink } else { quiet }, 0)
-                tui.kit.table_cell(mut v, terminal.sanitize(c.image), cols[1], quiet, 0)
-                tui.kit.table_cell(mut v, terminal.sanitize(c.status), cols[2], if on { ok } else { quiet }, 0)
-                tui.kit.table_cell(mut v, terminal.sanitize(c.ports), cols[3], quiet, 0)
+                if grouping {
+                    tui.kit.table_cell(mut v, if first { one_line(c.project) } else { "" }, cols[0], ink, 0)
+                }
+                tui.kit.table_cell(mut v, one_line(c.name), cols[k], if on { ink } else { quiet }, 0)
+                tui.kit.table_cell(mut v, one_line(c.image), cols[k + 1], quiet, 0)
+                tui.kit.table_cell(mut v, one_line(c.status), cols[k + 2], if on { ok } else { quiet }, 0)
+                tui.kit.table_cell(mut v, one_line(c.ports), cols[k + 3], quiet, 0)
+                if with_load {
+                    let (cpu, mem) = load_cells(s.loads, c)
+                    tui.kit.table_cell(mut v, cpu, cols[k + 4], quiet, 0)
+                    tui.kit.table_cell(mut v, mem, cols[k + 5], quiet, 0)
+                }
             }
             v.on_click(.Pick(i))
         }
@@ -184,7 +269,7 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
     match s.screen {
         .List => [
-            hint("s", "start/stop"), hint("r", "restart"), hint("enter", "logs"),
+            hint("s", "start/stop"), hint("r", "restart"), hint("x", "shell"), hint("enter", "logs"),
             hint("d", "disk"), hint("q", "quit"),
         ],
         .Logs => [hint("arrows", "scroll"), hint("end", "follow"), hint("esc", "back"), hint("q", "quit")],
@@ -296,6 +381,8 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             }
             if s.screen != .Disk { s.offline = "" }
         }
+        // Only stored: a reading never moves the selection or changes the offline message.
+        .Loaded(loads) => s.loads = loads,
         .Measured(disk) => {
             s.disk = .Some(disk)
             if s.screen is .Disk { s.offline = "" }
@@ -396,7 +483,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     }
     if s.screen is .List {
         if s.lost {
-            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) {
+            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'x') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) {
                 say(mut s, "That container is gone. Press Up or Down to choose another", true)
                 return .Redraw
             }
@@ -415,6 +502,17 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         if is_key(ev, 'r') {
             act_on_selected(mut s, "restart")
             return .Redraw
+        }
+        if is_key(ev, 'x') {
+            if s.table.selected >= s.items.len() { return .None }
+            let c = s.items[s.table.selected]
+            if !c.running() {
+                say(mut s, "${c.name} is not running. Press s to start it", true)
+                return .Redraw
+            }
+            s.shell = .Some(Shell { id: c.id.clone(), name: c.name.clone() })
+            // Close the screen; run_screens opens the shell and then the screen again.
+            return .Quit
         }
         if is_key(ev, 'd') {
             s.disk = .None
@@ -506,14 +604,44 @@ fn next_look(watches: std.sync.Channel<Watch>, move now: Watch) -> Option<Watch>
     .Some(now)
 }
 
-/// Keeps the current screen fresh until the app closes `watches`.
+/// The ids of the running containers in a fresh list, whose CPU and memory to read.
+fn running_ids(msg: Msg) -> Vec<str> {
+    let ids: Vec<str> = []
+    if msg is .Listed(items) {
+        for c in items { if c.running() { ids.push(c.id.clone()) } }
+    }
+    ids
+}
+
+/// Reads each container in `ids`. One that fails, most likely because it just stopped, is left out:
+/// that says nothing about Docker being offline.
+fn samples(sock: str, ids: Vec<str>) -> Vec<bdock.docker.Sample> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let out: Vec<bdock.docker.Sample> = []
+    for id in ids {
+        let got = try bdock.docker.sample(sock, id)
+        if got is .Ok(one) { out.push(one.clone()) }
+    }
+    out
+}
+
+/// Keeps the current screen fresh until the app closes `watches`. On the list it also reads CPU and
+/// memory, after sending the list so that the readings never hold it up.
 fn refresher(
     sock: str, watches: std.sync.Channel<Watch>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
 ) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys, std.tasks.Tasks } {
+    let before: Vec<bdock.docker.Sample> = []
     loop (now: Watch = .List) {
         if look(sock, now) is .Some(msg) {
+            let listed = msg is .Listed(_)
+            let ids = running_ids(msg)
             if inbox.send(move msg) is .Err(_) { return }
             let _ = waker.wake()
+            if listed {
+                let after = samples(sock, ids)
+                if inbox.send(.Loaded(loads(before, after))) is .Err(_) { return }
+                let _ = waker.wake()
+                before = after
+            }
         }
         let .Some(next) = next_look(watches, move now) else { return }
         continue(next)
@@ -544,16 +672,70 @@ fn measurer(
     }
 }
 
+/// One line of `bdock ls`: name, image, status, ports and Compose project, split by tabs. The
+/// project came last, so scripts that read the first four fields still work.
+pub fn ls_line(c: bdock.docker.Container) -> str {
+    // Clean each field on its own: one_line turns a tab or a newline into a space.
+    let name = one_line(c.name)
+    let image = one_line(c.image)
+    let status = one_line(c.status)
+    let ports = one_line(c.ports)
+    let project = one_line(c.project)
+    "$name\t$image\t$status\t$ports\t$project\n"
+}
+
+/// The command that opens a shell in container `id`: bash if it has one, otherwise sh. `-H` keeps it
+/// on bdock's socket, whatever the user's `docker context` says. The user's shell runs as a child of
+/// a small `sh` wrapper (no `exec`) that always exits 0, so a non-zero code from `docker exec` comes
+/// from docker or from a missing `sh`, never from the user's last command. Interactive bash and sh
+/// put the user's commands in their own process group, so Ctrl-C does not reach the wrapper.
+pub fn shell_argv(sock: str, id: str) -> Vec<str> {
+    [
+        "docker", "-H", "unix://$sock", "exec", "-it", id.clone(), "sh", "-c",
+        "if command -v bash >/dev/null 2>&1; then bash; else sh; fi; exit 0",
+    ]
+}
+
+/// The note after a shell in `name` ended, and whether it is bad. The wrapper from `shell_argv`
+/// exits 0 however the user left, so a non-zero code comes from docker: 126 and 127 mean there is
+/// no `sh`, anything else (a stopped or removed container, a docker error) is shown with its code.
+/// A signal or an unknown end means docker itself was cut off, usually by the user, so it is green.
+pub fn shell_note(name: str, exit: std.sys.Exit) -> (str, bool) {
+    if exit is .Code(code) {
+        if code == 126 || code == 127 { return ("$name has no shell (sh)", true) }
+        if code != 0 { return ("Shell in $name ended with docker exit code $code", true) }
+    }
+    ("Shell in $name closed", false)
+}
+
+/// Opens a shell in `sh` on this terminal and waits for it to end. bdock's screen must be closed.
+fn open_shell(sock: str, sh: Shell) -> (str, bool) needs { std.sys.Process, std.sys.Stdio } {
+    let name = one_line(sh.name)
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in shell_argv(sock, sh.id) {
+        let b = std.bytes.Bytes.new()
+        b.push_str(a)
+        argv.push(move b)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    try {
+        std.sys.Stdio.write_out("bdock: shell in $name. Type exit to return.\n")?
+        shell_note(name, std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            ("The docker command is missing. Install it: sudo apt install docker.io", true)
+        } else {
+            ("Could not open a shell: ${kind.message()}", true)
+        },
+    }
+}
+
 /// `bdock ls`: prints the containers and exits, for scripts and quick checks.
 fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     try {
-        for c in bdock.docker.containers(sock)? {
-            // Clean each field on its own: sanitize turns a tab into a space.
-            let name = terminal.sanitize(c.name)
-            let image = terminal.sanitize(c.image)
-            let status = terminal.sanitize(c.status)
-            std.sys.Stdio.write_out("$name\t$image\t$status\t${terminal.sanitize(c.ports)}\n")?
-        }
+        for c in bdock.docker.containers(sock)? { std.sys.Stdio.write_out(ls_line(c))? }
         0
     } catch {
         bdock.docker.Failed { message } => {
@@ -566,11 +748,26 @@ fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock,
 
 fn run_app(sock: str) -> u8
     needs {
-        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks,
-        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals,
+        std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+    // Ctrl-C and Ctrl-\ in a shell must reach the shell, not end bdock, which waits on the same
+    // terminal. Watching them holds them back from every thread started after this, and std clears
+    // that again in each child it spawns. bdock never reads the watcher: its screen takes those keys
+    // as keys, so only a signal from outside lands here and is dropped.
+    let calm = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit]) catch { _ => return run_screens(sock) }
+    let code = run_screens(sock)
+    let _ = try std.sys.SignalWatcher.close(move calm)
+    code
+}
+
+/// Runs the screen, and a shell between two runs of it, until the user quits.
+fn run_screens(sock: str) -> u8
+    needs {
+        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc,
+        std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     let config = tui.RunConfig { title: "bdock" }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(64)
@@ -588,20 +785,32 @@ fn run_app(sock: str) -> u8
         let a = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { refresher(sock, watches, inbox, waker) } }
         let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { worker(sock, jobs, inbox, waker) } }
         let c = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { measurer(sock, measures, inbox, waker) } }
-        status = tui.run(
-            mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg =>
-                let action = update(mut s, move msg)
-                hand_over(mut s, watches, jobs, measures)
-                action
-            },
-            { mut s, ev, _ =>
-                let action = on_key(mut s, ev)
-                hand_over(mut s, watches, jobs, measures)
-                action
-            },
-        )
+        // The background tasks and their channels outlive each run of the screen, which keeps the
+        // selection, notes and readings. tui wants a new Runtime for every run.
+        while true {
+            let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            status = tui.run(
+                mut rt, mut state, config, wake, inbox,
+                { mut s, mut v => draw(mut s, mut v) },
+                { mut s, move msg =>
+                    let action = update(mut s, move msg)
+                    hand_over(mut s, watches, jobs, measures)
+                    action
+                },
+                { mut s, ev, _ =>
+                    let action = on_key(mut s, ev)
+                    hand_over(mut s, watches, jobs, measures)
+                    action
+                },
+            )
+            if status != 0 { break }
+            let .Some(sh) = std.mem.take(mut state.shell) else { break }
+            let (text, bad) = open_shell(sock, sh)
+            say(mut state, text, bad)
+            // Show the list as it is now, instead of on the next timer.
+            state.watch = .Some(.List)
+            hand_over(mut state, watches, jobs, measures)
+        }
         // Leave now: a background task may be waiting on a slow or stuck Docker, and joining it would
         // keep the window open. Docker finishes any stop or restart it has already received.
         std.os.exit(if status == 0 { 0 } else { 1 })
@@ -627,13 +836,20 @@ fn hand_over(
     if std.mem.take(mut s.job) is .Some(j) { let _ = jobs.try_send(move j) }
 }
 
+/// The socket to use for a BDOCK_SOCKET of `given`. An empty one falls back to the default socket
+/// instead of naming no socket.
+pub fn socket_from(given: str) -> str {
+    if given.is_empty() { bdock.docker.SOCKET.clone() } else { given.clone() }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let args = std.os.args()
-        let sock = std.sys.Env.var("BDOCK_SOCKET") ?? bdock.docker.SOCKET
+        // An empty BDOCK_SOCKET falls back to the default socket instead of naming no socket.
+        let sock = socket_from(std.sys.Env.var("BDOCK_SOCKET") ?? "")
         if args.is_empty() { return run_app(sock) }
         if args.len() == 1 && args[0] == "ls" { return print_list(sock) }
         std.sys.Stdio.eprintln("usage: bdock        open the app\n       bdock ls     print the containers")

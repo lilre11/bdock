@@ -75,3 +75,101 @@ test "writes sizes the way Docker does" {
     assert size_text(1500) == "1.5 kB"
     assert size_text(2_340_000_000) == "2.3 GB"
 }
+
+test "reads the Compose project from its label" {
+    let json = """
+        [{"Id":"a","Names":["/shop-web-1"],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"}},{"Id":"b","Names":["/solo"],"Labels":{}},{"Id":"c","Names":["/nolabels"]},{"Id":"d","Names":["/nulled"],"Labels":null},{"Id":"e","Names":["/odd"],"Labels":{"com.docker.compose.project":7}}]
+        """
+    let cs = parse_containers(b(json).view_of())?
+    assert cs.len() == 5
+    assert cs[0].project == "shop"
+    for i in 1..5 { assert cs[i].project == "" }
+}
+
+fn named(name: str, project: str) -> Container {
+    Container {
+        id: name.clone(), name: name.clone(), image: "", state: "", status: "", ports: "",
+        project: project.clone(),
+    }
+}
+
+test "groups containers by Compose project, and puts the rest last" {
+    let mixed: Vec<Container> = [
+        named("zeta", ""), named("shop-web-1", "shop"), named("blog-web-1", "blog"), named("alpha", ""),
+        named("shop-db-1", "shop"), named("blog-db-1", "blog"), named("shop-db-1-old", "shop"),
+    ]
+    let order: Vec<str> = []
+    for c in grouped(mixed) { order.push(c.name.clone()) }
+    let want: Vec<str> = ["blog-db-1", "blog-web-1", "shop-db-1", "shop-db-1-old", "shop-web-1", "alpha", "zeta"]
+    assert order == want
+    assert grouped([]).is_empty()
+}
+
+fn reading(cpu: u64, system: u64, cpus: u64) -> Sample {
+    Sample { id: "a", cpu, system, cpus, memory: 0 }
+}
+
+test "reads CPU and memory, without the cache, on cgroup v2" {
+    let json = """
+        {"cpu_stats":{"cpu_usage":{"total_usage":5000},"system_cpu_usage":90000,"online_cpus":4},"precpu_stats":{},"memory_stats":{"usage":10000000,"stats":{"inactive_file":2000000,"active_file":5}}}
+        """
+    let x = parse_sample("abc", b(json).view_of())?
+    assert x.id == "abc"
+    assert x.cpu == 5000
+    assert x.system == 90000
+    assert x.cpus == 4
+    assert x.memory == 8000000
+}
+
+test "reads memory without the cache on cgroup v1 too" {
+    let json = """
+        {"cpu_stats":{"cpu_usage":{"total_usage":1},"system_cpu_usage":2,"online_cpus":1},"memory_stats":{"usage":9000,"stats":{"cache":5000,"inactive_file":100,"total_inactive_file":3000}}}
+        """
+    assert parse_sample("a", b(json).view_of())?.memory == 6000
+}
+
+test "a cache larger than the usage does not wrap around" {
+    let json = """
+        {"memory_stats":{"usage":100,"stats":{"inactive_file":500}}}
+        """
+    assert parse_sample("a", b(json).view_of())?.memory == 100
+}
+
+test "an empty or odd stats reply reads as zero" {
+    let x = parse_sample("a", b("{}").view_of())?
+    assert x.cpu == 0 && x.system == 0 && x.memory == 0
+    assert x.cpus == 1
+    let odd = parse_sample("a", b("""
+        {"cpu_stats":null,"memory_stats":{"usage":"lots","stats":7}}
+        """).view_of())?
+    assert odd.memory == 0
+    let bad = try parse_sample("a", b("nonsense").view_of())
+    assert bad.is_err()
+}
+
+test "counts the CPUs from percpu_usage when online_cpus is missing" {
+    let json = """
+        {"cpu_stats":{"cpu_usage":{"total_usage":7,"percpu_usage":[1,2,3,1]},"system_cpu_usage":9}}
+        """
+    assert parse_sample("a", b(json).view_of())?.cpus == 4
+}
+
+test "CPU use is the difference between two readings" {
+    // Half a core on a two-core machine over one second: 50%.
+    assert cpu_tenths(reading(1_000_000_000, 10_000_000_000, 2), reading(1_500_000_000, 12_000_000_000, 2)) == .Some(500)
+    // Two full cores: 200%.
+    assert cpu_tenths(reading(0, 0, 2), reading(2_000, 2_000, 2)) == .Some(2000)
+    // No time passed, or the counter began again after a restart.
+    assert cpu_tenths(reading(5, 100, 2), reading(9, 100, 2)) == .None
+    assert cpu_tenths(reading(500, 100, 2), reading(20, 200, 2)) == .None
+    // A product too large for u64 gives no number instead of a crash.
+    assert cpu_tenths(reading(0, 0, 64), reading(18_000_000_000_000_000, 18_000_000_000_000_001, 64)) == .None
+}
+
+test "writes CPU use like docker stats" {
+    assert cpu_text(0) == "0.0%"
+    assert cpu_text(3) == "0.3%"
+    assert cpu_text(99) == "9.9%"
+    assert cpu_text(100) == "10%"
+    assert cpu_text(2504) == "250%"
+}

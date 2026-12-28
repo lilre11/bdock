@@ -3,8 +3,14 @@ namespace bdock
 fn box_of(id: str, name: str, state: str) -> bdock.docker.Container {
     bdock.docker.Container {
         id: id.clone(), name: name.clone(), image: "nginx", state: state.clone(),
-        status: "Up 2 minutes", ports: "8080->80",
+        status: "Up 2 minutes", ports: "8080->80", project: "",
     }
+}
+
+fn in_project(id: str, name: str, project: str) -> bdock.docker.Container {
+    let c = box_of(id, name, "running")
+    c.project = project.clone()
+    c
 }
 
 fn key(code: u32) -> terminal.Event { terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS } }
@@ -273,4 +279,221 @@ test "a failed clean-up measures disk use again" {
     s.watch = .None
     let _ = update(mut s, .Problem("build prune failed"))
     assert s.watch is .Some(.Disk)
+}
+
+test "names each Compose project once, on its group's first row" {
+    let s = State {}
+    let _ = update(mut s, .Listed([
+        in_project("a1", "web", "alpha"), in_project("b2", "db", "alpha"), in_project("c3", "api", "beta"),
+        box_of("d4", "solo", "running"),
+    ]))
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    // Rows: title, blank, header, then one per container.
+    assert app.row(2).contains("PROJECT")
+    assert app.row(3).contains("alpha") && app.row(3).contains("web")
+    assert !app.row(4).contains("alpha") && app.row(4).contains("db")
+    assert app.row(5).contains("beta") && app.row(5).contains("api")
+    assert !app.row(6).contains("beta") && app.row(6).contains("solo")
+}
+
+test "a list scrolled into a group still names its project on the top row" {
+    let s = State {}
+    let _ = update(mut s, .Listed([
+        in_project("a1", "one", "alpha"), in_project("b2", "two", "alpha"), in_project("c3", "three", "alpha"),
+        in_project("d4", "four", "alpha"), in_project("e5", "five", "alpha"),
+    ]))
+    // Ten rows leave room for three containers.
+    let app = tui.TestApp.new<Msg>(100, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..4 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.contains("one")
+    assert app.contains("five")
+    assert app.row(3).contains("alpha")
+    assert !app.row(4).contains("alpha")
+}
+
+test "without Compose projects there is no PROJECT column" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("NAME")
+    assert !app.contains("PROJECT")
+}
+
+test "the selection stays on its container when grouping reorders the list" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Listed(bdock.docker.grouped([
+        box_of("a1", "web", "running"), box_of("b2", "db", "exited"), in_project("c3", "api", "shop"),
+    ])))
+    assert s.items[0].id == "c3"
+    assert s.items[s.table.selected].id == "b2"
+    let _ = on_key(mut s, key('s'))
+    assert s.job is .Some(.Act { verb, id, .. }) && verb == "start" && id == "b2"
+}
+
+test "bdock ls writes five fields, the project last and maybe empty" {
+    assert ls_line(in_project("a1", "shop-web-1", "shop")) == "shop-web-1\tnginx\tUp 2 minutes\t8080->80\tshop\n"
+    assert ls_line(box_of("b2", "solo", "running")) == "solo\tnginx\tUp 2 minutes\t8080->80\t\n"
+    let fields = ls_line(box_of("b2", "solo", "running")).split("\t")
+    assert fields.len() == 5
+}
+
+test "bdock ls keeps a label with a newline on one line" {
+    assert ls_line(in_project("a1", "web", "a\nb\tc")) == "web\tnginx\tUp 2 minutes\t8080->80\ta b c\n"
+}
+
+fn reading(id: str, cpu: u64, system: u64, memory: u64) -> bdock.docker.Sample {
+    bdock.docker.Sample { id: id.clone(), cpu, system, cpus: 1, memory }
+}
+
+test "CPU use needs two readings of the same container" {
+    let first = loads([], [reading("a1", 0, 0, 7)])
+    assert first.len() == 1
+    assert first[0].id == "a1" && first[0].cpu is .None && first[0].memory == 7
+    let second = loads([reading("a1", 0, 0, 7)], [reading("a1", 30, 1000, 8), reading("c3", 5, 1000, 9)])
+    assert second[0].cpu == .Some(30)
+    assert second[0].memory == 8
+    assert second[1].id == "c3" && second[1].cpu is .None
+}
+
+test "running containers show CPU and memory once read" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.contains("CPU")
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .Some(3), memory: 9_800_000 }, Load { id: "b2", cpu: .Some(5), memory: 1 }]))
+    app.draw { mut v => draw(mut s, mut v) }
+    // Rows: title, blank, header, web (running), db (stopped).
+    assert app.row(2).contains("CPU") && app.row(2).contains("MEM")
+    assert app.row(3).contains("0.3%") && app.row(3).contains("9.8 MB")
+    assert !app.row(4).contains("%") && !app.row(4).contains("1 B")
+    // The first reading has memory but no CPU use yet.
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .None, memory: 9_800_000 }]))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(3).contains("9.8 MB") && !app.row(3).contains("%")
+}
+
+test "without running containers there are no CPU and MEM columns" {
+    let s = State {}
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited")]))
+    let _ = update(mut s, .Loaded([Load { id: "b2", cpu: .Some(3), memory: 1 }]))
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("NAME")
+    assert !app.contains("CPU")
+    assert !app.contains("MEM")
+}
+
+test "a reading leaves the selection and the offline message alone" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Listed([box_of("a1", "web", "running")]))
+    assert s.lost
+    let _ = update(mut s, .Offline("Docker is not running"))
+    let at = s.table.selected
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .Some(1), memory: 1 }]))
+    assert s.lost
+    assert s.table.selected == at
+    assert s.offline == "Docker is not running"
+    let t = two()
+    let _ = on_key(mut t, key(terminal.KEY_DOWN))
+    let _ = update(mut t, .Loaded([]))
+    assert t.items[t.table.selected].id == "b2"
+}
+
+test "x on a running container closes the screen for a shell in it" {
+    let s = two()
+    let action = on_key(mut s, key('x'))
+    assert action is .Quit
+    assert s.shell is .Some(sh) && sh.id == "a1" && sh.name == "web"
+}
+
+test "x on a stopped container says so and keeps the screen" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let action = on_key(mut s, key('x'))
+    assert !(action is .Quit)
+    assert s.shell is .None
+    assert s.note.contains("db is not running")
+    assert s.note_bad
+}
+
+test "x on a lost selection opens no shell" {
+    let s = two()
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited")]))
+    assert s.lost
+    let action = on_key(mut s, key('x'))
+    assert !(action is .Quit)
+    assert s.shell is .None
+    assert s.note.contains("That container is gone")
+}
+
+test "x does nothing in a dialog or on the log screen" {
+    let s = two()
+    let _ = on_key(mut s, key('s'))
+    assert s.ask is .Some(_)
+    let action = on_key(mut s, key('x'))
+    assert !(action is .Quit)
+    assert s.shell is .None
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.screen is .Logs
+    let action2 = on_key(mut s, key('x'))
+    assert !(action2 is .Quit)
+    assert s.shell is .None
+}
+
+test "the list shows the x shell hint" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("shell")
+}
+
+test "the shell command keeps to bdock's socket and the chosen container" {
+    let argv = shell_argv("/var/run/docker.sock", "a1")
+    assert argv.len() == 9
+    assert argv[0] == "docker"
+    assert argv[1] == "-H"
+    assert argv[2] == "unix:///var/run/docker.sock"
+    assert argv[3] == "exec"
+    assert argv[4] == "-it"
+    assert argv[5] == "a1"
+    assert argv[6] == "sh"
+    assert argv[7] == "-c"
+    assert argv[8].contains("then bash; else sh; fi; exit 0")
+    assert !argv[8].contains("exec bash")
+    assert shell_argv("/tmp/x.sock", "b2")[2] == "unix:///tmp/x.sock"
+    assert shell_argv("/tmp/x.sock", "b2")[5] == "b2"
+}
+
+test "a shell note is green only when the shell really closed" {
+    let (text, bad) = shell_note("web", .Code(0))
+    assert text == "Shell in web closed"
+    assert !bad
+    let (text1, bad1) = shell_note("web", .Code(1))
+    assert text1 == "Shell in web ended with docker exit code 1"
+    assert bad1
+    let (text130, bad130) = shell_note("web", .Code(130))
+    assert text130.contains("docker exit code 130")
+    assert bad130
+    for code in [126u8, 127] {
+        let (t, b) = shell_note("web", .Code(code))
+        assert t == "web has no shell (sh)"
+        assert b
+    }
+    let (ts, bs) = shell_note("web", .Signal(9))
+    assert ts == "Shell in web closed"
+    assert !bs
+    let (tu, bu) = shell_note("web", .Unknown)
+    assert tu == "Shell in web closed"
+    assert !bu
+}
+
+test "an empty BDOCK_SOCKET falls back to the default socket" {
+    assert socket_from("") == "/var/run/docker.sock"
+    assert socket_from("/tmp/x.sock") == "/tmp/x.sock"
 }

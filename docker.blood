@@ -23,6 +23,8 @@ pub struct Container {
     pub state: str
     pub status: str
     pub ports: str
+    /// The Compose project it belongs to, or "" when it was not started by Compose.
+    pub project: str
 }
 
 @derive(Copy)
@@ -144,6 +146,11 @@ fn number_at(v: std.json.Value, key: str) -> u64 {
     if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
 }
 
+/// The value of label `key`, or "" when there is none.
+fn label_at(c: std.json.Value, key: str) -> str {
+    if c.get_view("Labels") is .Some(labels) { text_at(labels, key) } else { "" }
+}
+
 fn parse_body(body: [u8]) -> std.json.Value fails { Failed } {
     std.json.Value.parse_bytes(body) catch {
         _ => fail Failed { message: "Docker sent JSON this client cannot read" },
@@ -151,6 +158,9 @@ fn parse_body(body: [u8]) -> std.json.Value fails { Failed } {
 }
 
 // ---- Containers
+
+/// Compose puts this label on every container it starts, and finds its projects by it.
+const PROJECT_LABEL: str = "com.docker.compose.project"
 
 fn ports_text(c: std.json.Value) -> str {
     let out: Vec<str> = []
@@ -185,15 +195,53 @@ pub fn parse_containers(body: [u8]) -> Vec<Container> fails { Failed } {
                 state: text_at(c, "State"),
                 status: text_at(c, "Status"),
                 ports: ports_text(c),
+                project: label_at(c, PROJECT_LABEL),
             })
         }
     }
     out
 }
 
+/// Whether `a` sorts before `b`, comparing bytes. Compose project names are lower-case ASCII, so
+/// this reads as A to Z.
+fn before(a: str, b: str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] != y[i] { return x[i] < y[i] }
+    }
+    x.len() < y.len()
+}
+
+/// Compose projects first, by project and then by name; containers without one last, by name.
+fn goes_before(a: Container, b: Container) -> bool {
+    if a.project.is_empty() != b.project.is_empty() { return !a.project.is_empty() }
+    if a.project != b.project { return before(a.project, b.project) }
+    before(a.name, b.name)
+}
+
+/// The containers grouped by Compose project. A recreated container keeps its place, which Docker's
+/// own order by creation time does not. Insertion sort: lists are short, and it keeps ties in order.
+pub fn grouped(move items: Vec<Container>) -> Vec<Container> {
+    let all = items
+    let out: Vec<Container> = []
+    for c in move all {
+        let at = out.len()
+        for k in 0..out.len() {
+            if goes_before(c, out[k]) {
+                at = k
+                break
+            }
+        }
+        // `at` is never past the end, so this cannot fail.
+        let _ = try out.insert(at, move c)
+    }
+    out
+}
+
 pub fn containers(sock: str) -> Vec<Container> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
     let r = request(sock, "GET", "/containers/json?all=1", PATIENCE_NS)?
-    parse_containers(r.body.view_of())?
+    grouped(parse_containers(r.body.view_of())?)
 }
 
 /// `verb` is `start`, `stop` or `restart`.
@@ -224,6 +272,83 @@ pub fn logs(sock: str, id: str, tail: u64) -> Vec<str>
     let raw = if r.framed { unframe(r.body.view_of()) } else { r.body.clone() }
     let text = std.text.from_utf8_lossy(raw.view_of())
     text.lines()
+}
+
+// ---- CPU and memory
+
+/// How long one container's numbers may take. A stuck Docker must not hold up the next refresh for long.
+const STATS_PATIENCE_NS: u64 = 3_000_000_000
+
+/// The largest u64, to catch a product that would not fit.
+const MOST: u64 = 18_446_744_073_709_551_615
+
+/// One reading of a container's counters. `cpu` (the container's CPU time) and `system` (the whole
+/// machine's) are running totals in nanoseconds, so only the difference between two readings says
+/// how busy it was.
+pub struct Sample {
+    pub id: str
+    pub cpu: u64
+    pub system: u64
+    /// CPUs the container can use, so a full core reads 100% and two read 200%.
+    pub cpus: u64
+    /// Memory in use, without the page cache that the kernel can drop at any time.
+    pub memory: u64
+}
+
+pub fn parse_sample(id: str, body: [u8]) -> Sample fails { Failed } {
+    let v = parse_body(body)?
+    let cpu: u64 = 0
+    let system: u64 = 0
+    let cpus: u64 = 0
+    if v.get_view("cpu_stats") is .Some(c) {
+        system = number_at(c, "system_cpu_usage")
+        cpus = number_at(c, "online_cpus")
+        if c.get_view("cpu_usage") is .Some(u) {
+            cpu = number_at(u, "total_usage")
+            if cpus == 0 {
+                if u.get_view("percpu_usage") is .Some(each) { cpus = each.len() }
+            }
+        }
+    }
+    if cpus == 0 { cpus = 1 }
+    let memory: u64 = 0
+    if v.get_view("memory_stats") is .Some(m) {
+        memory = number_at(m, "usage")
+        if m.get_view("stats") is .Some(st) {
+            // Like `docker stats`: cgroup v1 names the cache total_inactive_file, cgroup v2
+            // inactive_file. v1 has both, so its own name is looked for first.
+            let cache: u64 = 0
+            if st.get_view("total_inactive_file") is .Some(_) {
+                cache = number_at(st, "total_inactive_file")
+            } else {
+                cache = number_at(st, "inactive_file")
+            }
+            if cache < memory { memory = memory - cache }
+        }
+    }
+    Sample { id: id.clone(), cpu, system, cpus, memory }
+}
+
+/// The CPU use between two readings, in tenths of a percent of one core. `.None` when the readings
+/// cannot be compared: no time passed, or the container restarted and its counter began again.
+pub fn cpu_tenths(before: Sample, after: Sample) -> Option<u64> {
+    if after.system <= before.system || after.cpu < before.cpu { return .None }
+    let used = after.cpu - before.cpu
+    let scale = std.num.min(after.cpus, 1_000_000) * 1000
+    if used > MOST / scale { return .None }
+    .Some(used * scale / (after.system - before.system))
+}
+
+/// `0.3%` below ten, `12%` from ten up.
+pub fn cpu_text(tenths: u64) -> str {
+    if tenths < 100 { "${tenths / 10}.${tenths % 10}%" } else { "${tenths / 10}%" }
+}
+
+/// Reads a container's counters once. Without one-shot, Docker would wait about a second to take
+/// two readings itself; bdock keeps the previous reading instead.
+pub fn sample(sock: str, id: str) -> Sample needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let r = request(sock, "GET", "/containers/$id/stats?stream=false&one-shot=true", STATS_PATIENCE_NS)?
+    parse_sample(id, r.body.view_of())?
 }
 
 // ---- Disk
