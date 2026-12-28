@@ -464,27 +464,33 @@ test "the shell command keeps to bdock's socket and the chosen container" {
     assert argv[5] == "a1"
     assert argv[6] == "sh"
     assert argv[7] == "-c"
-    assert argv[8].contains("exec bash")
+    assert argv[8].contains("then bash; else sh; fi; exit 0")
+    assert !argv[8].contains("exec bash")
     assert shell_argv("/tmp/x.sock", "b2")[2] == "unix:///tmp/x.sock"
     assert shell_argv("/tmp/x.sock", "b2")[5] == "b2"
 }
 
-test "only a missing shell counts as a bad end" {
-    for code in [0u8, 1, 130] {
-        let (text, bad) = shell_note("web", .Code(code))
-        assert text == "Shell in web closed"
-        assert !bad
-    }
-    for code in [126u8, 127] {
-        let (text, bad) = shell_note("web", .Code(code))
-        assert text == "web has no shell (sh)"
-        assert bad
-    }
-    let (text, bad) = shell_note("web", .Signal(9))
+test "a shell note is green only when the shell really closed" {
+    let (text, bad) = shell_note("web", .Code(0))
     assert text == "Shell in web closed"
     assert !bad
-    let (_, bad2) = shell_note("web", .Unknown)
-    assert !bad2
+    let (text1, bad1) = shell_note("web", .Code(1))
+    assert text1 == "Shell in web ended with docker exit code 1"
+    assert bad1
+    let (text130, bad130) = shell_note("web", .Code(130))
+    assert text130.contains("docker exit code 130")
+    assert bad130
+    for code in [126u8, 127] {
+        let (t, b) = shell_note("web", .Code(code))
+        assert t == "web has no shell (sh)"
+        assert b
+    }
+    let (ts, bs) = shell_note("web", .Signal(9))
+    assert ts == "Shell in web closed"
+    assert !bs
+    let (tu, bu) = shell_note("web", .Unknown)
+    assert tu == "Shell in web closed"
+    assert !bu
 }
 
 test "an empty BDOCK_SOCKET falls back to the default socket" {

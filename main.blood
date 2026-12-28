@@ -685,18 +685,26 @@ pub fn ls_line(c: bdock.docker.Container) -> str {
 }
 
 /// The command that opens a shell in container `id`: bash if it has one, otherwise sh. `-H` keeps it
-/// on bdock's socket, whatever the user's `docker context` says.
+/// on bdock's socket, whatever the user's `docker context` says. The user's shell runs as a child of
+/// a small `sh` wrapper (no `exec`) that always exits 0, so a non-zero code from `docker exec` comes
+/// from docker or from a missing `sh`, never from the user's last command. Interactive bash and sh
+/// put the user's commands in their own process group, so Ctrl-C does not reach the wrapper.
 pub fn shell_argv(sock: str, id: str) -> Vec<str> {
     [
         "docker", "-H", "unix://$sock", "exec", "-it", id.clone(), "sh", "-c",
-        "if command -v bash >/dev/null 2>&1; then exec bash; fi; exec sh",
+        "if command -v bash >/dev/null 2>&1; then bash; else sh; fi; exit 0",
     ]
 }
 
-/// The note after a shell in `name` ended, and whether it is bad. A shell exits with its last
-/// command's code, so only 126 and 127, which `docker exec` gives when there is no `sh`, count.
+/// The note after a shell in `name` ended, and whether it is bad. The wrapper from `shell_argv`
+/// exits 0 however the user left, so a non-zero code comes from docker: 126 and 127 mean there is
+/// no `sh`, anything else (a stopped or removed container, a docker error) is shown with its code.
+/// A signal or an unknown end means docker itself was cut off, usually by the user, so it is green.
 pub fn shell_note(name: str, exit: std.sys.Exit) -> (str, bool) {
-    if exit is .Code(code) && (code == 126 || code == 127) { return ("$name has no shell (sh)", true) }
+    if exit is .Code(code) {
+        if code == 126 || code == 127 { return ("$name has no shell (sh)", true) }
+        if code != 0 { return ("Shell in $name ended with docker exit code $code", true) }
+    }
     ("Shell in $name closed", false)
 }
 
