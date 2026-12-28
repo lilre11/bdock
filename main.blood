@@ -747,7 +747,9 @@ pub fn main() -> u8 {
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let args = std.os.args()
-        let sock = std.sys.Env.var("BDOCK_SOCKET") ?? bdock.docker.SOCKET
+        // An empty BDOCK_SOCKET falls back to the default socket instead of naming no socket.
+        let given = std.sys.Env.var("BDOCK_SOCKET") ?? ""
+        let sock = if given.is_empty() { bdock.docker.SOCKET } else { given }
         if args.is_empty() { return run_app(sock) }
         if args.len() == 1 && args[0] == "ls" { return print_list(sock) }
         std.sys.Stdio.eprintln("usage: bdock        open the app\n       bdock ls     print the containers")
