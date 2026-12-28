@@ -340,3 +340,7 @@ test "bdock ls writes five fields, the project last and maybe empty" {
     let fields = ls_line(box_of("b2", "solo", "running")).split("\t")
     assert fields.len() == 5
 }
+
+test "bdock ls keeps a label with a newline on one line" {
+    assert ls_line(in_project("a1", "web", "a\nb\tc")) == "web\tnginx\tUp 2 minutes\t8080->80\ta b c\n"
+}
