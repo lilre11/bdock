@@ -3,8 +3,14 @@ namespace bdock
 fn box_of(id: str, name: str, state: str) -> bdock.docker.Container {
     bdock.docker.Container {
         id: id.clone(), name: name.clone(), image: "nginx", state: state.clone(),
-        status: "Up 2 minutes", ports: "8080->80",
+        status: "Up 2 minutes", ports: "8080->80", project: "",
     }
+}
+
+fn in_project(id: str, name: str, project: str) -> bdock.docker.Container {
+    let c = box_of(id, name, "running")
+    c.project = project.clone()
+    c
 }
 
 fn key(code: u32) -> terminal.Event { terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS } }
@@ -273,4 +279,64 @@ test "a failed clean-up measures disk use again" {
     s.watch = .None
     let _ = update(mut s, .Problem("build prune failed"))
     assert s.watch is .Some(.Disk)
+}
+
+test "names each Compose project once, on its group's first row" {
+    let s = State {}
+    let _ = update(mut s, .Listed([
+        in_project("a1", "web", "alpha"), in_project("b2", "db", "alpha"), in_project("c3", "api", "beta"),
+        box_of("d4", "solo", "running"),
+    ]))
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    // Rows: title, blank, header, then one per container.
+    assert app.row(2).contains("PROJECT")
+    assert app.row(3).contains("alpha") && app.row(3).contains("web")
+    assert !app.row(4).contains("alpha") && app.row(4).contains("db")
+    assert app.row(5).contains("beta") && app.row(5).contains("api")
+    assert !app.row(6).contains("beta") && app.row(6).contains("solo")
+}
+
+test "a list scrolled into a group still names its project on the top row" {
+    let s = State {}
+    let _ = update(mut s, .Listed([
+        in_project("a1", "one", "alpha"), in_project("b2", "two", "alpha"), in_project("c3", "three", "alpha"),
+        in_project("d4", "four", "alpha"), in_project("e5", "five", "alpha"),
+    ]))
+    // Ten rows leave room for three containers.
+    let app = tui.TestApp.new<Msg>(100, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..4 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.contains("one")
+    assert app.contains("five")
+    assert app.row(3).contains("alpha")
+    assert !app.row(4).contains("alpha")
+}
+
+test "without Compose projects there is no PROJECT column" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("NAME")
+    assert !app.contains("PROJECT")
+}
+
+test "the selection stays on its container when grouping reorders the list" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Listed(bdock.docker.grouped([
+        box_of("a1", "web", "running"), box_of("b2", "db", "exited"), in_project("c3", "api", "shop"),
+    ])))
+    assert s.items[0].id == "c3"
+    assert s.items[s.table.selected].id == "b2"
+    let _ = on_key(mut s, key('s'))
+    assert s.job is .Some(.Act { verb, id, .. }) && verb == "start" && id == "b2"
+}
+
+test "bdock ls writes five fields, the project last and maybe empty" {
+    assert ls_line(in_project("a1", "shop-web-1", "shop")) == "shop-web-1\tnginx\tUp 2 minutes\t8080->80\tshop\n"
+    assert ls_line(box_of("b2", "solo", "running")) == "solo\tnginx\tUp 2 minutes\t8080->80\t\n"
+    let fields = ls_line(box_of("b2", "solo", "running")).split("\t")
+    assert fields.len() == 5
 }

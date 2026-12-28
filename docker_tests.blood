@@ -75,3 +75,32 @@ test "writes sizes the way Docker does" {
     assert size_text(1500) == "1.5 kB"
     assert size_text(2_340_000_000) == "2.3 GB"
 }
+
+test "reads the Compose project from its label" {
+    let json = """
+        [{"Id":"a","Names":["/shop-web-1"],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"}},{"Id":"b","Names":["/solo"],"Labels":{}},{"Id":"c","Names":["/nolabels"]},{"Id":"d","Names":["/nulled"],"Labels":null},{"Id":"e","Names":["/odd"],"Labels":{"com.docker.compose.project":7}}]
+        """
+    let cs = parse_containers(b(json).view_of())?
+    assert cs.len() == 5
+    assert cs[0].project == "shop"
+    for i in 1..5 { assert cs[i].project == "" }
+}
+
+fn named(name: str, project: str) -> Container {
+    Container {
+        id: name.clone(), name: name.clone(), image: "", state: "", status: "", ports: "",
+        project: project.clone(),
+    }
+}
+
+test "groups containers by Compose project, and puts the rest last" {
+    let mixed: Vec<Container> = [
+        named("zeta", ""), named("shop-web-1", "shop"), named("blog-web-1", "blog"), named("alpha", ""),
+        named("shop-db-1", "shop"), named("blog-db-1", "blog"), named("shop-db-1-old", "shop"),
+    ]
+    let order: Vec<str> = []
+    for c in grouped(mixed) { order.push(c.name.clone()) }
+    let want: Vec<str> = ["blog-db-1", "blog-web-1", "shop-db-1", "shop-db-1-old", "shop-web-1", "alpha", "zeta"]
+    assert order == want
+    assert grouped([]).is_empty()
+}

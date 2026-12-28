@@ -35,7 +35,13 @@ Already have Docker on Linux? Skip the script, download `bdock-linux-x86_64` fro
 
 ## Use
 
-Type `bdock` to open the app, or `bdock ls` to print the containers and exit.
+Type `bdock` to open the app, or `bdock ls` to print the containers and exit. `bdock ls` writes one
+line per container with tab-separated fields: name, image, status, ports and Compose project (empty
+when there is none).
+
+Containers that `docker compose` started are grouped by project, A to Z, with the project's name in
+the PROJECT column; the rest come last. Within each group they are sorted by name, so a recreated
+container keeps its place.
 
 | Key | What it does |
 | --- | --- |
@@ -61,7 +67,7 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 - **Keep projects inside Ubuntu**, such as in `~/projects`. Files under `/mnt/c` are much slower.
 - **Keep-running uses memory** until you run `wsl --shutdown`, which also stops your containers. Delete
   the two timeout lines from `%USERPROFILE%\.wslconfig` to undo it.
-- **Not there yet:** Compose grouping, CPU and memory use, a shell into a container, ARM.
+- **Not there yet:** CPU and memory use, a shell into a container, ARM.
 
 ## Build it yourself
 

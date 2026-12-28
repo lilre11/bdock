@@ -69,20 +69,26 @@ pub struct State {
 
 // ---- Drawing
 
-fn columns() -> Vec<tui.kit.TableCol> {
-    [
-        .{ title: "NAME", width: .FillWeight(3) },
-        .{ title: "IMAGE", width: .FillWeight(3) },
-        .{ title: "STATUS", width: .FillWeight(3) },
-        .{ title: "PORTS", width: .FillWeight(2) },
-    ]
+fn columns(with_project: bool) -> Vec<tui.kit.TableCol> {
+    let cols: Vec<tui.kit.TableCol> = []
+    if with_project { cols.push(.{ title: "PROJECT", width: .FillWeight(2) }) }
+    cols.push(.{ title: "NAME", width: .FillWeight(3) })
+    cols.push(.{ title: "IMAGE", width: .FillWeight(3) })
+    cols.push(.{ title: "STATUS", width: .FillWeight(3) })
+    cols.push(.{ title: "PORTS", width: .FillWeight(2) })
+    cols
+}
+
+/// Whether any container belongs to a Compose project, which earns the PROJECT column.
+fn has_projects(items: Vec<bdock.docker.Container>) -> bool {
+    for c in items { if !c.project.is_empty() { return true } }
+    false
 }
 
 fn draw_list(s: State, mut v: tui.View<Msg>) {
     let quiet = v.theme().quiet.foreground
     let ok = v.theme().ok.foreground
     let ink = v.theme().text.foreground
-    let cols = columns()
     if !s.loaded {
         v.text("Loading containers...", .{ dim: true })
         return
@@ -91,18 +97,28 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
         v.text("No containers yet. Try: docker run -d --name web -p 8080:80 nginx", .{ dim: true })
         return
     }
+    let grouping = has_projects(s.items)
+    let cols = columns(grouping)
+    // With grouping, the PROJECT column comes first and the others move one to the right.
+    let k: u64 = if grouping { 1 } else { 0 }
     tui.kit.table_header(mut v, "head", cols, s.table, 1)
     let (from, to) = s.table.visible_bounds(s.items.len(), s.rows)
     for i in from..to {
         let c = s.items[i]
         let on = c.running()
+        // The project is named once per group, and again on the top row so a scrolled list says
+        // whose containers it shows.
+        let first = i == from || s.items[i - 1].project != c.project
         // Not tui.kit.table_row: its rows take focus, and a focused row swallows Enter.
         v.indexed(i) { mut v =>
             v.row_keyed("row", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: !s.lost && i == s.table.selected }) { mut v =>
-                tui.kit.table_cell(mut v, terminal.sanitize(c.name), cols[0], if on { ink } else { quiet }, 0)
-                tui.kit.table_cell(mut v, terminal.sanitize(c.image), cols[1], quiet, 0)
-                tui.kit.table_cell(mut v, terminal.sanitize(c.status), cols[2], if on { ok } else { quiet }, 0)
-                tui.kit.table_cell(mut v, terminal.sanitize(c.ports), cols[3], quiet, 0)
+                if grouping {
+                    tui.kit.table_cell(mut v, if first { terminal.sanitize(c.project) } else { "" }, cols[0], ink, 0)
+                }
+                tui.kit.table_cell(mut v, terminal.sanitize(c.name), cols[k], if on { ink } else { quiet }, 0)
+                tui.kit.table_cell(mut v, terminal.sanitize(c.image), cols[k + 1], quiet, 0)
+                tui.kit.table_cell(mut v, terminal.sanitize(c.status), cols[k + 2], if on { ok } else { quiet }, 0)
+                tui.kit.table_cell(mut v, terminal.sanitize(c.ports), cols[k + 3], quiet, 0)
             }
             v.on_click(.Pick(i))
         }
@@ -544,16 +560,22 @@ fn measurer(
     }
 }
 
+/// One line of `bdock ls`: name, image, status, ports and Compose project, split by tabs. The
+/// project came last, so scripts that read the first four fields still work.
+pub fn ls_line(c: bdock.docker.Container) -> str {
+    // Clean each field on its own: sanitize turns a tab into a space.
+    let name = terminal.sanitize(c.name)
+    let image = terminal.sanitize(c.image)
+    let status = terminal.sanitize(c.status)
+    let ports = terminal.sanitize(c.ports)
+    let project = terminal.sanitize(c.project)
+    "$name\t$image\t$status\t$ports\t$project\n"
+}
+
 /// `bdock ls`: prints the containers and exits, for scripts and quick checks.
 fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     try {
-        for c in bdock.docker.containers(sock)? {
-            // Clean each field on its own: sanitize turns a tab into a space.
-            let name = terminal.sanitize(c.name)
-            let image = terminal.sanitize(c.image)
-            let status = terminal.sanitize(c.status)
-            std.sys.Stdio.write_out("$name\t$image\t$status\t${terminal.sanitize(c.ports)}\n")?
-        }
+        for c in bdock.docker.containers(sock)? { std.sys.Stdio.write_out(ls_line(c))? }
         0
     } catch {
         bdock.docker.Failed { message } => {
