@@ -39,6 +39,27 @@ test "reads containers" {
     assert cs[1].ports == ""
 }
 
+test "only a running container with a failing health check is unhealthy" {
+    let cs = parse_containers(b("""
+        [{"State":"running","Status":"Up 5 minutes (unhealthy)"},{"State":"running","Status":"Up 5 minutes (healthy)"},{"State":"running","Status":"Up 2 seconds (health: starting)"},{"State":"running","Status":"Up 5 minutes"},{"State":"exited","Status":"Exited (1) 5 minutes ago"}]
+        """).view_of())?
+    assert cs.len() == 5
+    assert cs[0].unhealthy()
+    for i in 1..5 { assert !cs[i].unhealthy() }
+}
+
+test "the project command keeps to bdock's socket and names its project in one argument" {
+    let argv = project_argv("/tmp/d.sock", "stop", "-f x")
+    assert argv == ["docker", "-H", "unix:///tmp/d.sock", "compose", "--progress", "quiet", "--project-name=-f x", "stop"]
+}
+
+test "a failed project command says why" {
+    let missing = compose_problem(.Code(125), "unknown flag: --progress\n\nUsage:  docker [OPTIONS] COMMAND")
+    assert missing.contains("Docker Compose is missing")
+    assert compose_problem(.Code(1), "\nport is already allocated\nmore\n") == "port is already allocated"
+    assert !compose_problem(.Code(1), "").is_empty()
+}
+
 test "missing fields do not crash" {
     let cs = parse_containers(b("""
         [{"Names":null}]
