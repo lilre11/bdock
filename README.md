@@ -43,6 +43,10 @@ Containers that `docker compose` started are grouped by project, A to Z, with th
 the PROJECT column; the rest come last. Within each group they are sorted by name, so a recreated
 container keeps its place.
 
+While containers are running, the CPU and MEM columns show how busy each one is, refreshed with the
+list. CPU is like `docker stats`: 100% is one full core, so a container using two cores shows 200%.
+MEM is the memory it uses, without the file cache the kernel can free at any time.
+
 | Key | What it does |
 | --- | --- |
 | Up, Down | Choose a container |
@@ -67,7 +71,7 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 - **Keep projects inside Ubuntu**, such as in `~/projects`. Files under `/mnt/c` are much slower.
 - **Keep-running uses memory** until you run `wsl --shutdown`, which also stops your containers. Delete
   the two timeout lines from `%USERPROFILE%\.wslconfig` to undo it.
-- **Not there yet:** CPU and memory use, a shell into a container, ARM.
+- **Not there yet:** a shell into a container, ARM.
 
 ## Build it yourself
 

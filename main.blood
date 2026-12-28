@@ -22,6 +22,7 @@ pub enum Msg {
     Listed { items: Vec<bdock.docker.Container> }
     Logged { id: str, lines: Vec<str> }
     Measured { disk: bdock.docker.Disk }
+    Loaded { loads: Vec<Load> }
     Unmeasured { why: str }
     Offline { why: str }
     Done { text: str }
@@ -29,6 +30,30 @@ pub enum Msg {
     Pick { at: u64 }
     Yes
     No
+}
+
+/// How busy a running container is, for the CPU and MEM columns.
+pub struct Load {
+    pub id: str
+    /// Tenths of a percent of one core; `.None` until there are two readings to compare.
+    pub cpu: Option<u64>
+    pub memory: u64
+}
+
+/// One `Load` per new reading, its CPU use measured against the previous reading of the same container.
+pub fn loads(before: Vec<bdock.docker.Sample>, after: Vec<bdock.docker.Sample>) -> Vec<Load> {
+    let out: Vec<Load> = []
+    for a in after {
+        let cpu: Option<u64> = .None
+        for b in before {
+            if b.id == a.id {
+                cpu = bdock.docker.cpu_tenths(b, a)
+                break
+            }
+        }
+        out.push(Load { id: a.id.clone(), cpu, memory: a.memory })
+    }
+    out
 }
 
 @derive(Copy, Eq)
@@ -42,6 +67,8 @@ pub struct State {
     /// meant for it cannot act on the container that took its row.
     pub lost: bool = false
     pub loaded: bool = false
+    /// The latest CPU and memory readings of the running containers.
+    pub loads: Vec<Load> = []
     pub offline: str = ""
     pub note: str = ""
     pub note_bad: bool = false
@@ -69,14 +96,30 @@ pub struct State {
 
 // ---- Drawing
 
-fn columns(with_project: bool) -> Vec<tui.kit.TableCol> {
+fn columns(with_project: bool, with_load: bool) -> Vec<tui.kit.TableCol> {
     let cols: Vec<tui.kit.TableCol> = []
     if with_project { cols.push(.{ title: "PROJECT", width: .FillWeight(2) }) }
     cols.push(.{ title: "NAME", width: .FillWeight(3) })
     cols.push(.{ title: "IMAGE", width: .FillWeight(3) })
     cols.push(.{ title: "STATUS", width: .FillWeight(3) })
     cols.push(.{ title: "PORTS", width: .FillWeight(2) })
+    if with_load {
+        cols.push(.{ title: "CPU", width: .FillWeight(1) })
+        cols.push(.{ title: "MEM", width: .FillWeight(2) })
+    }
     cols
+}
+
+/// The CPU and MEM cells for `c`: empty when it is not running or has no reading yet.
+fn load_cells(loads: Vec<Load>, c: bdock.docker.Container) -> (str, str) {
+    if !c.running() { return ("", "") }
+    for l in loads {
+        if l.id == c.id {
+            let cpu = if l.cpu is .Some(t) { bdock.docker.cpu_text(t) } else { "" }
+            return (cpu, bdock.docker.size_text(l.memory))
+        }
+    }
+    ("", "")
 }
 
 /// Whether any container belongs to a Compose project, which earns the PROJECT column.
@@ -107,7 +150,10 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
         return
     }
     let grouping = has_projects(s.items)
-    let cols = columns(grouping)
+    let running = false
+    for c in s.items { if c.running() { running = true } }
+    let with_load = running && !s.loads.is_empty()
+    let cols = columns(grouping, with_load)
     // With grouping, the PROJECT column comes first and the others move one to the right.
     let k: u64 = if grouping { 1 } else { 0 }
     tui.kit.table_header(mut v, "head", cols, s.table, 1)
@@ -128,6 +174,11 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
                 tui.kit.table_cell(mut v, one_line(c.image), cols[k + 1], quiet, 0)
                 tui.kit.table_cell(mut v, one_line(c.status), cols[k + 2], if on { ok } else { quiet }, 0)
                 tui.kit.table_cell(mut v, one_line(c.ports), cols[k + 3], quiet, 0)
+                if with_load {
+                    let (cpu, mem) = load_cells(s.loads, c)
+                    tui.kit.table_cell(mut v, cpu, cols[k + 4], quiet, 0)
+                    tui.kit.table_cell(mut v, mem, cols[k + 5], quiet, 0)
+                }
             }
             v.on_click(.Pick(i))
         }
@@ -321,6 +372,8 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             }
             if s.screen != .Disk { s.offline = "" }
         }
+        // Only stored: a reading never moves the selection or changes the offline message.
+        .Loaded(loads) => s.loads = loads,
         .Measured(disk) => {
             s.disk = .Some(disk)
             if s.screen is .Disk { s.offline = "" }
@@ -531,14 +584,44 @@ fn next_look(watches: std.sync.Channel<Watch>, move now: Watch) -> Option<Watch>
     .Some(now)
 }
 
-/// Keeps the current screen fresh until the app closes `watches`.
+/// The ids of the running containers in a fresh list, whose CPU and memory to read.
+fn running_ids(msg: Msg) -> Vec<str> {
+    let ids: Vec<str> = []
+    if msg is .Listed(items) {
+        for c in items { if c.running() { ids.push(c.id.clone()) } }
+    }
+    ids
+}
+
+/// Reads each container in `ids`. One that fails, most likely because it just stopped, is left out:
+/// that says nothing about Docker being offline.
+fn samples(sock: str, ids: Vec<str>) -> Vec<bdock.docker.Sample> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let out: Vec<bdock.docker.Sample> = []
+    for id in ids {
+        let got = try bdock.docker.sample(sock, id)
+        if got is .Ok(one) { out.push(one.clone()) }
+    }
+    out
+}
+
+/// Keeps the current screen fresh until the app closes `watches`. On the list it also reads CPU and
+/// memory, after sending the list so that the readings never hold it up.
 fn refresher(
     sock: str, watches: std.sync.Channel<Watch>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
 ) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys, std.tasks.Tasks } {
+    let before: Vec<bdock.docker.Sample> = []
     loop (now: Watch = .List) {
         if look(sock, now) is .Some(msg) {
+            let listed = msg is .Listed(_)
+            let ids = running_ids(msg)
             if inbox.send(move msg) is .Err(_) { return }
             let _ = waker.wake()
+            if listed {
+                let after = samples(sock, ids)
+                if inbox.send(.Loaded(loads(before, after))) is .Err(_) { return }
+                let _ = waker.wake()
+                before = after
+            }
         }
         let .Some(next) = next_look(watches, move now) else { return }
         continue(next)

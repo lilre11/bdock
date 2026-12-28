@@ -344,3 +344,62 @@ test "bdock ls writes five fields, the project last and maybe empty" {
 test "bdock ls keeps a label with a newline on one line" {
     assert ls_line(in_project("a1", "web", "a\nb\tc")) == "web\tnginx\tUp 2 minutes\t8080->80\ta b c\n"
 }
+
+fn reading(id: str, cpu: u64, system: u64, memory: u64) -> bdock.docker.Sample {
+    bdock.docker.Sample { id: id.clone(), cpu, system, cpus: 1, memory }
+}
+
+test "CPU use needs two readings of the same container" {
+    let first = loads([], [reading("a1", 0, 0, 7)])
+    assert first.len() == 1
+    assert first[0].id == "a1" && first[0].cpu is .None && first[0].memory == 7
+    let second = loads([reading("a1", 0, 0, 7)], [reading("a1", 30, 1000, 8), reading("c3", 5, 1000, 9)])
+    assert second[0].cpu == .Some(30)
+    assert second[0].memory == 8
+    assert second[1].id == "c3" && second[1].cpu is .None
+}
+
+test "running containers show CPU and memory once read" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.contains("CPU")
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .Some(3), memory: 9_800_000 }, Load { id: "b2", cpu: .Some(5), memory: 1 }]))
+    app.draw { mut v => draw(mut s, mut v) }
+    // Rows: title, blank, header, web (running), db (stopped).
+    assert app.row(2).contains("CPU") && app.row(2).contains("MEM")
+    assert app.row(3).contains("0.3%") && app.row(3).contains("9.8 MB")
+    assert !app.row(4).contains("%") && !app.row(4).contains("1 B")
+    // The first reading has memory but no CPU use yet.
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .None, memory: 9_800_000 }]))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(3).contains("9.8 MB") && !app.row(3).contains("%")
+}
+
+test "without running containers there are no CPU and MEM columns" {
+    let s = State {}
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited")]))
+    let _ = update(mut s, .Loaded([Load { id: "b2", cpu: .Some(3), memory: 1 }]))
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("NAME")
+    assert !app.contains("CPU")
+    assert !app.contains("MEM")
+}
+
+test "a reading leaves the selection and the offline message alone" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Listed([box_of("a1", "web", "running")]))
+    assert s.lost
+    let _ = update(mut s, .Offline("Docker is not running"))
+    let at = s.table.selected
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .Some(1), memory: 1 }]))
+    assert s.lost
+    assert s.table.selected == at
+    assert s.offline == "Docker is not running"
+    let t = two()
+    let _ = on_key(mut t, key(terminal.KEY_DOWN))
+    let _ = update(mut t, .Loaded([]))
+    assert t.items[t.table.selected].id == "b2"
+}
