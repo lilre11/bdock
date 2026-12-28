@@ -32,6 +32,30 @@ test "lists containers with their details" {
     assert app.contains("start/stop")
 }
 
+/// The color of the status on screen row `row`, found by the "U" of "Up".
+fn status_color(app: tui.TestApp<Msg>, row: u64) -> terminal.Color {
+    for col in 0..app.rt.grid.cols {
+        if terminal.cell_text(app.rt.grid, col, row) == "U" { return terminal.cell_style(app.rt.grid, col, row).fg }
+    }
+    .Default
+}
+
+test "a failing health check turns the status red, and a passing one stays green" {
+    let sick = box_of("b2", "db", "running")
+    sick.status = "Up 5 minutes (unhealthy)"
+    let well = box_of("c3", "cache", "running")
+    well.status = "Up 5 minutes (healthy)"
+    let s = State {}
+    let _ = update(mut s, .Listed([box_of("a1", "web", "running"), sick, well]))
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    let red = app.rt.theme.danger.foreground
+    let green = app.rt.theme.ok.foreground
+    // Rows: title, blank, header, then one per container.
+    assert status_color(app, 4) == tui.to_term_style(red, red, 0).fg
+    assert status_color(app, 5) == tui.to_term_style(green, green, 0).fg
+}
+
 test "shows what to do when Docker is off" {
     let s = two()
     let _ = update(mut s, .Offline("Docker is not running"))
@@ -295,6 +319,254 @@ test "names each Compose project once, on its group's first row" {
     assert !app.row(4).contains("alpha") && app.row(4).contains("db")
     assert app.row(5).contains("beta") && app.row(5).contains("api")
     assert !app.row(6).contains("beta") && app.row(6).contains("solo")
+}
+
+/// Two containers in project "shop", the first in `state`, and one without a project.
+fn shop(state: str) -> State {
+    let web = in_project("a1", "web", "shop")
+    web.state = state.clone()
+    let db = in_project("b2", "db", "shop")
+    db.state = "exited"
+    let s = State {}
+    let _ = update(mut s, .Listed([db, web, box_of("c3", "solo", "running")]))
+    s
+}
+
+test "S stops a project that is partly up after a yes, even from a stopped container in it" {
+    let s = shop("running")
+    let _ = on_key(mut s, key('S'))
+    assert s.job is .None
+    let app = tui.TestApp.new<Msg>(100, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Stop all of shop?")
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Project { verb, name }) && verb == "stop" && name == "shop"
+    assert s.note == "Stopping all of shop..."
+}
+
+test "S starts a project at once when all of it is down, whatever runs outside it" {
+    let s = shop("exited")
+    let _ = on_key(mut s, key('S'))
+    assert s.ask is .None
+    assert s.job is .Some(.Project { verb, name }) && verb == "start" && name == "shop"
+}
+
+test "R restarts a project after a yes, and r still restarts one container" {
+    let s = shop("running")
+    let _ = on_key(mut s, key('R'))
+    assert s.job is .None
+    assert s.ask is .Some(.Project { verb, name }) && verb == "restart" && name == "shop"
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key('r'))
+    assert s.ask is .Some(.Act { verb, id, .. }) && verb == "restart" && id == "b2"
+}
+
+test "q during a project action needs a second q" {
+    let s = shop("exited")
+    let _ = on_key(mut s, key('S'))
+    assert on_key(mut s, key('q')) is .Redraw
+    assert s.note.contains("Still working on all of shop")
+    assert on_key(mut s, key('q')) is .Quit
+    let _ = update(mut s, .Done("All of shop: start finished"))
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "S and R do nothing without a project, or on a lost selection" {
+    let s = shop("running")
+    for _ in 0..2 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    let keys: Vec<u32> = ['S', 'R']
+    for k in keys {
+        let _ = on_key(mut s, key(k))
+        assert s.ask is .None && s.job is .None
+        assert s.note == "solo is not part of a Compose project"
+    }
+    let _ = update(mut s, .Listed([in_project("a1", "web", "shop")]))
+    let _ = on_key(mut s, key('S'))
+    assert s.ask is .None && s.job is .None
+    assert s.note.contains("That container is gone")
+}
+
+test "the project keys are shown only when there is a project, and fit in 80 columns" {
+    let s = shop("running")
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("S/R project") && app.contains("q quit")
+    let plain = two()
+    let other = tui.TestApp.new<Msg>(80, 20)
+    other.draw { mut v => draw(mut plain, mut v) }
+    assert !other.contains("S/R project")
+}
+
+test "Del removes a stopped container after a yes, and refuses one that is up" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.job is .None
+    assert s.note.contains("web is still running")
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.job is .None
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Remove db?") && app.contains("cannot be undone")
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Remove { id, .. }) && id == "b2"
+}
+
+test "Del does nothing on a lost selection or an empty list" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Listed([box_of("c3", "other", "exited")]))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.note.contains("That container is gone")
+    let none = State {}
+    let _ = on_key(mut none, key(terminal.KEY_DELETE))
+    assert none.ask is .None && none.job is .None
+}
+
+test "a stopped container's hint is remove, a running one's is shell" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("x shell") && !app.contains("del remove")
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("del remove") && !app.contains("x shell")
+    // The longest set of hints still fits.
+    let p = shop("running")
+    app.draw { mut v => draw(mut p, mut v) }
+    assert app.contains("S/R project") && app.contains("del remove") && app.contains("q quit")
+}
+
+test "text wraps between words, and a long word is cut" {
+    assert wrap_text("one two three", 7) == ["one two", "three"]
+    assert wrap_text("ab abcdefgh c", 3) == ["ab", "abc", "def", "gh", "c"]
+    assert wrap_text("日本語", 4) == ["日本", "語"]
+    assert wrap_text("a\nb", 9) == ["a b"]
+    assert wrap_text("", 5).is_empty()
+    assert wrap_text("日", 1) == ["日"]
+}
+
+test "a long error is shown to its end, and Escape clears it" {
+    let s = two()
+    let why = "failed to set up container networking: driver failed programming external connectivity on endpoint web: failed to bind host port 127.0.0.1:8080/tcp: address already in use"
+    let _ = update(mut s, .Problem(why.clone()))
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("already in use") && app.contains("q quit") && app.contains("web")
+    assert on_key(mut s, key(terminal.KEY_ESCAPE)) is .Redraw
+    assert s.note.is_empty()
+}
+
+test "a long error leaves the selected container on screen" {
+    let s = State {}
+    let items: Vec<bdock.docker.Container> = []
+    for i in 0..10 { items.push(box_of("id$i", "box$i", "running")) }
+    let _ = update(mut s, .Listed(items))
+    let app = tui.TestApp.new<Msg>(60, 14)
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..6 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    app.draw { mut v => draw(mut s, mut v) }
+    let long = ""
+    for _ in 0..60 { long = "$long word" }
+    let _ = update(mut s, .Problem(long))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("box6") && app.contains("word...") && app.contains("q quit")
+}
+
+fn typing(mut s: State, text: str) {
+    for b in std.bytes.of_str(text) { let _ = on_key(mut s, key(b.to_u32())) }
+}
+
+/// The log screen of "web", ten columns by three rows, with `lines` in it.
+fn log_screen(move lines: Vec<str>) -> State {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    s.rows = 3
+    s.cols = 10
+    let _ = update(mut s, .Logged { id: "a1", lines })
+    s
+}
+
+test "log search starts at the end and steps to older and newer lines" {
+    let s = log_screen(["ERROR 1", "b", "c", "d", "error 2", "f", "g", "h"])
+    typing(mut s, "/error")
+    assert s.finding && s.find.is_empty()
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert !s.finding && s.find_at == 4
+    assert s.note == "Line 2 of 2 with error"
+    let (from, to) = log_window(s.log_lines.len(), s.rows, s.log_up)
+    assert from <= 4 && 4 < to
+    let _ = on_key(mut s, key('n'))
+    assert s.find_at == 0 && log_window(s.log_lines.len(), s.rows, s.log_up) == (0, 3)
+    let _ = on_key(mut s, key('n'))
+    assert s.find_at == 0 && s.note == "No older line with error"
+    let _ = on_key(mut s, key('N'))
+    assert s.find_at == 4
+    // The first Escape ends the search, the second leaves the logs.
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.find.is_empty() && s.screen is .Logs
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.screen is .List
+}
+
+test "typing a search takes every key, and Escape or no match leaves the logs as they were" {
+    let s = log_screen(["one", "two"])
+    typing(mut s, "/quiz n")
+    assert s.find_text == "quiz n"
+    let _ = on_key(mut s, key(terminal.KEY_BACKSPACE))
+    assert s.find_text == "quiz "
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    assert s.find_text == "quiz "
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !s.finding && s.screen is .Logs && s.find.is_empty()
+    typing(mut s, "/zzz")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.find.is_empty() && s.note == "None of these 2 lines has zzz" && s.note_bad
+    // A keyboard where the slash needs Shift.
+    let _ = on_key(mut s, terminal.Event.Key { code: '/', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS })
+    assert s.finding
+}
+
+test "a search stays on its line while the logs grow and drop old lines" {
+    let s = log_screen(["a", "hit", "b", "c", "d"])
+    typing(mut s, "/hit")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.find_at == 1
+    let _ = update(mut s, .Logged { id: "a1", lines: ["a", "hit", "b", "c", "d", "e"] })
+    assert s.find_at == 1
+    let _ = update(mut s, .Logged { id: "a1", lines: ["hit", "b", "c", "d", "e", "f"] })
+    assert s.find_at == 0
+    let _ = update(mut s, .Logged { id: "a1", lines: [] })
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key('N'))
+    assert s.find_at == 0
+}
+
+test "a match far to the right scrolls into view, and following pauses on a match" {
+    let s = log_screen(["x", "y", "0123456789012345678901234567 needle", "z"])
+    typing(mut s, "/needle")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert skip_columns(s.log_lines[2], s.log_left).contains("needle")
+    assert s.log_up == 1
+    let app = tui.TestApp.new<Msg>(12, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("needle")
+}
+
+test "finds text whatever its case, more than once in a line" {
+    assert find_in("Big BIG", "big", 0) == .Some(0)
+    assert find_in("Big BIG", "big", 3) == .Some(4)
+    assert find_in("İstanbul ERR", "err", 0) == .Some(10)
+    assert find_in("abc", "", 0) is .None
+    let s = log_screen(["pre big mid BIG end"])
+    typing(mut s, "/big")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    // Highlighting changes no text.
+    assert app.contains("pre big mid BIG end")
+    assert app.contains("n older") && app.contains("q quit")
 }
 
 test "a list scrolled into a group still names its project on the top row" {

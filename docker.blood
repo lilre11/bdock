@@ -53,6 +53,10 @@ pub struct Reply {
 
 pub fn Container.running(c: Container) -> bool { c.state == "running" }
 
+/// Whether its health check is failing. In this API version the list says so only at the end of the
+/// status text: "Up 5 minutes (unhealthy)".
+pub fn Container.unhealthy(c: Container) -> bool { c.running() && c.status.contains("(unhealthy)") }
+
 /// Whether there is something to stop. A container in a crash loop is "restarting" between tries, and
 /// Docker answers a start for it with "already started", so only a stop ends the loop.
 pub fn Container.can_stop(c: Container) -> bool {
@@ -247,6 +251,50 @@ pub fn containers(sock: str) -> Vec<Container> needs { std.sys.Unix, std.sys.Net
 /// `verb` is `start`, `stop` or `restart`.
 pub fn act(sock: str, verb: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
     let _ = request(sock, "POST", "/containers/$id/$verb", 0)?
+}
+
+/// Deletes container `id`. Without `force`, Docker refuses one that is running, which is what we want if
+/// it started since the list was read. Without `v`, its volumes stay.
+pub fn remove(sock: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let _ = request(sock, "DELETE", "/containers/$id", 0)?
+}
+
+// ---- Compose projects
+
+/// The command that does `verb` (`start`, `stop` or `restart`) to a whole Compose project. Compose
+/// finds the containers by their labels, so it needs no compose file, and it follows their order: a
+/// database starts before what depends on it. `-H` keeps it on bdock's socket. `--progress quiet`
+/// leaves only errors in the output.
+pub fn project_argv(sock: str, verb: str, project: str) -> Vec<str> {
+    ["docker", "-H", "unix://$sock", "compose", "--progress", "quiet", "--project-name=$project", verb.clone()]
+}
+
+/// Why a command from `project_argv` failed, from how it ended and what it wrote to stderr.
+pub fn compose_problem(status: std.sys.Exit, stderr: str) -> str {
+    // Without the Compose plugin, docker itself stumbles over the first option it does not know.
+    if status is .Code(125) && stderr.contains("unknown flag") {
+        return "Docker Compose is missing. Install it: sudo apt install docker-compose-v2"
+    }
+    for line in stderr.lines() { if !line.is_empty() { return line.clone() } }
+    "docker compose failed without saying why"
+}
+
+/// Does `verb` to every container of a Compose project, and waits until it is done.
+pub fn act_on_project(sock: str, verb: str, project: str) needs { std.sys.Process } fails { Failed } {
+    let argv = project_argv(sock, verb, project)
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    // Away from the user's folder, so that a compose file or .env there plays no part.
+    std.sys.in_dir(mut cmd, "/")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            fail Failed { message: "The docker command is missing. Install it: sudo apt install docker.io" }
+        } else {
+            fail Failed { message: "Could not run docker compose: ${kind.message()}" }
+        },
+    }
+    if out.status is .Code(0) { return }
+    fail Failed { message: compose_problem(out.status, out.stderr) }
 }
 
 // ---- Logs

@@ -3,12 +3,12 @@
 Run Docker on Windows without Docker Desktop, and manage it from a tiny terminal app written in
 [Blood](https://github.com/anomalyco/blood).
 
-![bdock listing four containers](screenshot.svg)
+![bdock listing seven containers, most of them in two Compose projects](screenshot.svg)
 
 There are two parts, and you can use either one alone:
 
 - **`setup.sh`** installs Docker Engine inside Ubuntu on WSL2 and can keep it running in the background.
-- **`bdock`** is a single 1.2 MB program that lists containers, starts and stops them, follows logs and
+- **`bdock`** is a single 1.4 MB program that lists containers, starts and stops them, follows logs and
   frees disk space. It talks straight to Docker's socket.
 
 This is a young hobby project on a pre-alpha language. If you want something mature, use
@@ -47,17 +47,26 @@ While containers are running, the CPU and MEM columns show how busy each one is,
 list. CPU is like `docker stats`: 100% is one full core, so a container using two cores shows 200%.
 MEM is the memory it uses, without the file cache the kernel can free at any time.
 
+A status is green while its container runs, and red when its health check is failing.
+
 | Key | What it does |
 | --- | --- |
 | Up, Down | Choose a container |
 | `s` | Start it, or stop it after asking |
 | `r` | Restart it, after asking |
+| `S` | Stop its whole Compose project after asking, or start it if none of it is running |
+| `R` | Restart its whole Compose project, after asking |
+| Del | Remove it for good, after asking. It has to be stopped, and its volumes are kept |
 | `x` | Open a shell in it: bash if it has one, otherwise sh. Type exit to come back |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
+| `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
 | `d` | Show disk use. Then `p` cleans up, after asking |
 | Esc, `q` | Go back, quit |
 
-The shell runs the `docker` command, which `setup.sh` installs, on the same socket as bdock.
+The shell and the project keys run the `docker` command, which `setup.sh` installs, on the same socket
+as bdock. The project keys also need Docker Compose, which it installs too. They work without the
+compose file and follow its start order. As with `docker compose`, starting or restarting a project
+also runs its finished one-off containers again.
 
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 

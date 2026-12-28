@@ -15,6 +15,9 @@ pub enum Watch {
 /// Work that can take a while, such as stopping a container (up to 10 seconds).
 pub enum Job {
     Act { verb: str, id: str, name: str }
+    Remove { id: str, name: str }
+    /// Like `Act`, for every container of a Compose project.
+    Project { verb: str, name: str }
     Prune
 }
 
@@ -80,9 +83,9 @@ pub struct State {
     pub note: str = ""
     pub note_bad: bool = false
     pub busy: bool = false
-    /// The running job is a clean-up, which quitting would cut short.
-    pub cleaning: bool = false
-    /// `q` was just pressed during a clean-up; a second one quits.
+    /// What the running job is doing, if quitting would cut it short: a clean-up or a whole project.
+    pub unfinished: str = ""
+    /// `q` was just pressed during such a job; a second one quits.
     pub quit_asked: bool = false
     pub log_id: str = ""
     pub log_name: str = ""
@@ -91,6 +94,13 @@ pub struct State {
     pub log_up: u64 = 0
     /// Columns scrolled right, to read long lines.
     pub log_left: u64 = 0
+    /// The user is typing `find_text` after `/`.
+    pub finding: bool = false
+    pub find_text: str = ""
+    /// The text searched for in the logs, or "" without a search.
+    pub find: str = ""
+    /// The log line the search is on.
+    pub find_at: u64 = 0
     pub disk: Option<bdock.docker.Disk> = .None
     /// Work waiting for a yes. It names its container, so a changing list cannot redirect it.
     pub ask: Option<Job> = .None
@@ -149,6 +159,7 @@ fn one_line(s: str) -> str {
 fn draw_list(s: State, mut v: tui.View<Msg>) {
     let quiet = v.theme().quiet.foreground
     let ok = v.theme().ok.foreground
+    let danger = v.theme().danger.foreground
     let ink = v.theme().text.foreground
     if !s.loaded {
         v.text("Loading containers...", .{ dim: true })
@@ -170,6 +181,7 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
     for i in from..to {
         let c = s.items[i]
         let on = c.running()
+        let mood = if c.unhealthy() { danger } else if on { ok } else { quiet }
         // The project is named once per group, and again on the top row so a scrolled list says
         // whose containers it shows.
         let first = i == from || s.items[i - 1].project != c.project
@@ -181,7 +193,7 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
                 }
                 tui.kit.table_cell(mut v, one_line(c.name), cols[k], if on { ink } else { quiet }, 0)
                 tui.kit.table_cell(mut v, one_line(c.image), cols[k + 1], quiet, 0)
-                tui.kit.table_cell(mut v, one_line(c.status), cols[k + 2], if on { ok } else { quiet }, 0)
+                tui.kit.table_cell(mut v, one_line(c.status), cols[k + 2], mood, 0)
                 tui.kit.table_cell(mut v, one_line(c.ports), cols[k + 3], quiet, 0)
                 if with_load {
                     let (cpu, mem) = load_cells(s.loads, c)
@@ -238,13 +250,43 @@ fn most_left(s: State) -> u64 {
     if widest > s.cols { widest - s.cols } else { 0 }
 }
 
+/// Where `needle` next occurs in `line`, from byte `from` on. Capital A to Z and small letters count as
+/// the same; that keeps every byte in its place, so the result is a position in `line` itself.
+pub fn find_in(line: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() { return .None }
+    (try std.text.find_from(std.text.ascii_lower_str(line), std.text.ascii_lower_str(needle), from)).ok()
+}
+
+/// One log line with every `needle` in it highlighted, most strongly on the line the search is on.
+fn draw_found(line: str, needle: str, here: bool, mut v: tui.View<Msg>) {
+    let plain: tui.Style = .{ foreground: v.theme().text.foreground }
+    let color = if here { v.theme().accent.foreground } else { v.theme().text.foreground }
+    let hit: tui.Style = .{ foreground: color, reverse: true, bold: here }
+    v.rich(.{ width: .Fill }) { mut v =>
+        let at: u64 = 0
+        while find_in(line, needle, at) is .Some(from) {
+            if from > at { v.span(line[at..from], plain) }
+            at = from + needle.len()
+            v.span(line[from..at], hit)
+        }
+        if at < line.len() { v.span(line[at..line.len()], plain) }
+    }
+}
+
 fn draw_logs(s: State, mut v: tui.View<Msg>) {
     if s.log_lines.is_empty() {
         v.text("No output yet.", .{ dim: true })
         return
     }
     let (from, to) = log_window(s.log_lines.len(), s.rows, s.log_up)
-    for i in from..to { v.text(skip_columns(s.log_lines[i], s.log_left), .{ width: .Fill }) }
+    for i in from..to {
+        let line = skip_columns(s.log_lines[i], s.log_left)
+        if find_in(line, s.find, 0) is .Some(_) {
+            draw_found(line, s.find, i == s.find_at, mut v)
+        } else {
+            v.text(line, .{ width: .Fill })
+        }
+    }
 }
 
 fn draw_disk(s: State, mut v: tui.View<Msg>) {
@@ -268,11 +310,27 @@ fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.cl
 fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
     match s.screen {
-        .List => [
-            hint("s", "start/stop"), hint("r", "restart"), hint("x", "shell"), hint("enter", "logs"),
-            hint("d", "disk"), hint("q", "quit"),
-        ],
-        .Logs => [hint("arrows", "scroll"), hint("end", "follow"), hint("esc", "back"), hint("q", "quit")],
+        .List => {
+            let keys: Vec<tui.kit.KeyHint> = [hint("s", "start/stop"), hint("r", "restart")]
+            if has_projects(s.items) { keys.push(hint("S/R", "project")) }
+            // A shell needs a running container and removing needs a stopped one, so one hint is enough.
+            let down = !s.lost && s.table.selected < s.items.len() && !s.items[s.table.selected].can_stop()
+            keys.push(if down { hint("del", "remove") } else { hint("x", "shell") })
+            keys.push(hint("enter", "logs"))
+            keys.push(hint("d", "disk"))
+            keys.push(hint("q", "quit"))
+            keys
+        }
+        .Logs => if s.finding {
+            [hint("enter", "find"), hint("esc", "cancel")]
+        } else if !s.find.is_empty() {
+            [
+                hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("end", "follow"),
+                hint("esc", "end search"), hint("q", "quit"),
+            ]
+        } else {
+            [hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("esc", "back"), hint("q", "quit")]
+        },
         .Disk => [hint("p", "clean up"), hint("esc", "back"), hint("q", "quit")],
     }
 }
@@ -300,6 +358,19 @@ fn question(job: Job) -> (str, str, str) {
                 ("Stop $who?", "It goes offline until you start it again, and work it has not saved yet may be lost.", "Stop")
             }
         }
+        .Remove { name, .. } => (
+            "Remove ${one_line(name)}?",
+            "Deletes this container and any files kept only inside it. Its volumes and image are kept. This cannot be undone.",
+            "Remove",
+        ),
+        .Project { verb, name } => {
+            let who = one_line(name)
+            if verb == "restart" {
+                ("Restart all of $who?", "Every container in this Compose project goes offline for a moment, and finished ones run again. Work they have not saved yet may be lost.", "Restart")
+            } else {
+                ("Stop all of $who?", "Every container in this Compose project goes offline until you start it again, and work they have not saved yet may be lost.", "Stop")
+            }
+        }
         .Prune => (
             "Clean up Docker?",
             "Deletes untagged images that no container uses, and build cache. Containers, networks and volumes are kept. This cannot be undone.",
@@ -308,13 +379,59 @@ fn question(job: Job) -> (str, str, str) {
     }
 }
 
+/// `text` in lines of at most `cols` columns, broken between words where possible.
+pub fn wrap_text(text: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line: str = ""
+    for word in std.text.split_whitespace(text) {
+        if !line.is_empty() {
+            if std.text.str_width(line) + 1 + std.text.str_width(word) <= cols {
+                line = "$line $word"
+                continue
+            }
+            out.push(line.clone())
+        }
+        line = word.clone()
+        // A word longer than a line, such as an id, is cut wherever the line ends.
+        while std.text.str_width(line) > cols {
+            let at: u64 = 0
+            let wide: u64 = 0
+            while at < line.len() {
+                let next = std.text.next_grapheme(line, at)
+                wide += std.text.str_width(line[at..next])
+                if wide > cols && at > 0 { break }
+                at = next
+            }
+            out.push(line[0..at].clone())
+            line = line[at..line.len()].clone()
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+/// The note, in full unless it would take more than a third of a screen `h` rows high.
+fn note_lines(s: State, h: u64) -> Vec<str> {
+    let lines = wrap_text(s.note, s.cols)
+    let most = std.num.max(h / 3, 1)
+    if lines.len() > most {
+        lines.truncate(most)
+        lines[most - 1] = "${lines[most - 1]}..."
+    }
+    lines
+}
+
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
-    // Title, blank line, table header, note and key hints take the other rows.
-    let h = v.height().to_u64()
-    s.rows = if h > 8 { h - 7 } else { 1 }
     // One column of padding on each side.
     let w = v.width().to_u64()
     s.cols = if w > 2 { w - 2 } else { 1 }
+    // Title, blank line, table header, note and key hints take the other rows.
+    let h = v.height().to_u64()
+    let note = note_lines(s, h)
+    let taken = 6 + std.num.max(note.len(), 1)
+    s.rows = if h > taken + 1 { h - taken } else { 1 }
+    // A longer note leaves fewer rows, and the selected container must stay among them.
+    s.table.clamp(s.items.len(), s.rows)
     let danger = v.theme().danger.foreground
     let good = v.theme().ok.foreground
     v.col(.{ width: .Fill, height: .Fill, padding: .xy(1, 0) }) { mut v =>
@@ -331,7 +448,13 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
                 }
             }
         }
-        v.text(s.note, .{ foreground: if s.note_bad { danger } else { good }, width: .Fill })
+        if s.finding {
+            v.text("Find: ${s.find_text}_", .{ bold: true, width: .Fill, cut: .Left })
+        } else if note.is_empty() {
+            v.text("")
+        } else {
+            for line in note { v.text(line, .{ foreground: if s.note_bad { danger } else { good }, width: .Fill }) }
+        }
         tui.kit.key_hints(mut v, "keys", hints(s))
         if s.ask is .Some(job) {
             let (head, body, ok) = question(job)
@@ -376,6 +499,11 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
                     let most = if fresh.len() > s.rows { fresh.len() - s.rows } else { 0 }
                     s.log_up = std.num.min(s.log_up + grown(s.log_lines, fresh), most)
                 }
+                // Keep the search on its line, which moves up as older ones drop off the start.
+                if !s.find.is_empty() {
+                    let dropped = s.log_lines.len() + grown(s.log_lines, fresh) - fresh.len()
+                    s.find_at = if s.find_at > dropped { s.find_at - dropped } else { 0 }
+                }
                 s.log_lines = fresh
                 s.log_left = std.num.min(s.log_left, most_left(s))
             }
@@ -393,7 +521,7 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
         .Offline(why) => if s.screen != .Disk { s.offline = terminal.sanitize(why) },
         .Done(text) => {
             s.busy = false
-            s.cleaning = false
+            s.unfinished = ""
             say(mut s, text, false)
             // Show the effect at once instead of on the next timer.
             s.watch = .Some(if s.screen is .Disk { .Disk } else { .List })
@@ -401,7 +529,7 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
         }
         .Problem(text) => {
             s.busy = false
-            s.cleaning = false
+            s.unfinished = ""
             say(mut s, text, true)
             // A clean-up that failed part way still changed the numbers.
             if s.screen is .Disk { s.watch = .Some(.Disk) }
@@ -416,24 +544,127 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
     .Redraw
 }
 
+/// The nearest line with the search text, from line `from` on towards newer lines, or up to and
+/// including it towards older ones.
+fn nearest(s: State, from: u64, older: bool) -> Option<u64> {
+    if older {
+        let i = std.num.min(from + 1, s.log_lines.len())
+        while i > 0 {
+            i -= 1
+            if find_in(s.log_lines[i], s.find, 0) is .Some(_) { return .Some(i) }
+        }
+    } else {
+        for i in from..s.log_lines.len() {
+            if find_in(s.log_lines[i], s.find, 0) is .Some(_) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Puts the search on line `at` and scrolls there.
+fn show_found(mut s: State, at: u64) {
+    s.find_at = at
+    let total = s.log_lines.len()
+    let most = if total > s.rows { total - s.rows } else { 0 }
+    let (from, to) = log_window(total, s.rows, s.log_up)
+    if at < from || at >= to {
+        let end = std.num.min(at + s.rows / 2 + 1, total)
+        s.log_up = std.num.min(total - end, most)
+    }
+    // Following would soon push the line off the screen, so pause, unless that hides the line itself.
+    if s.log_up == 0 && most > 0 && at + 1 < total { s.log_up = 1 }
+    let line = s.log_lines[at]
+    let pos = find_in(line, s.find, 0) ?? 0
+    let left = std.text.str_width(line[0..pos])
+    let right = left + std.text.str_width(s.find)
+    if left < s.log_left || right > s.log_left + s.cols {
+        s.log_left = if right <= s.cols { 0 } else { std.num.min(left - std.num.min(left, s.cols / 3), most_left(s)) }
+    }
+    let nth: u64 = 0
+    let count: u64 = 0
+    for i in 0..total {
+        if find_in(s.log_lines[i], s.find, 0) is .Some(_) {
+            count += 1
+            if i <= at { nth += 1 }
+        }
+    }
+    say(mut s, "Line $nth of $count with ${s.find}", false)
+}
+
+/// Searches for what was typed: first at or above the bottom of the screen, then below it.
+fn start_search(mut s: State) {
+    s.finding = false
+    s.find = s.find_text.clone()
+    s.note = ""
+    if s.find.is_empty() { return }
+    let (_, to) = log_window(s.log_lines.len(), s.rows, s.log_up)
+    let hit: Option<u64> = .None
+    if to > 0 { hit = nearest(s, to - 1, true) }
+    if hit is .None { hit = nearest(s, to, false) }
+    if hit is .Some(at) {
+        show_found(mut s, at)
+        return
+    }
+    say(mut s, "None of these ${s.log_lines.len()} lines has ${s.find}", true)
+    s.find = ""
+}
+
+/// The character `ev` types, if it types one.
+fn typed(ev: terminal.Event) -> Option<u32> {
+    if ev is .Key { code, mods, kind, .. } {
+        let held = terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
+        if kind == terminal.KEY_RELEASE || (mods & held) != 0 { return .None }
+        // Keys that type nothing have codes in Unicode's private range, or are control codes.
+        if code < 32 || code == 127 || (code >= 0xD800 && code <= 0xF8FF) || code > 0x10FFFF { return .None }
+        return .Some(code)
+    }
+    .None
+}
+
+/// A key while the search text is being typed.
+fn on_find_key(mut s: State, ev: terminal.Event) {
+    if is_key(ev, terminal.KEY_ENTER) {
+        start_search(mut s)
+    } else if is_key(ev, terminal.KEY_ESCAPE) {
+        s.finding = false
+    } else if is_key(ev, terminal.KEY_BACKSPACE) {
+        if !s.find_text.is_empty() {
+            let end = std.text.prev_grapheme(s.find_text, s.find_text.len())
+            s.find_text = s.find_text[0..end].clone()
+        }
+    } else if typed(ev) is .Some(c) {
+        std.text.push_scalar(mut s.find_text, c)
+    }
+}
+
 fn go(mut s: State, screen: Screen, move watch: Watch) {
     s.screen = screen
     s.note = ""
     s.watch = .Some(watch)
 }
 
+fn doing_text(verb: str, who: str) -> str {
+    match verb {
+        "stop" => "Stopping $who...",
+        "restart" => "Restarting $who...",
+        _ => "Starting $who...",
+    }
+}
+
 /// Hands `job` to the worker and says so.
 fn begin(mut s: State, move job: Job) {
     let doing = match job {
-        .Act { verb, name, .. } => match verb {
-            "stop" => "Stopping $name...",
-            "restart" => "Restarting $name...",
-            _ => "Starting $name...",
-        },
+        .Act { verb, name, .. } => doing_text(verb, name),
+        .Remove { name, .. } => "Removing $name...",
+        .Project { verb, name } => doing_text(verb, "all of $name"),
         .Prune => "Cleaning up...",
     }
     s.busy = true
-    s.cleaning = job is .Prune
+    s.unfinished = match job {
+        .Act { .. } | .Remove { .. } => "",
+        .Project { name, .. } => "working on all of $name",
+        .Prune => "cleaning up",
+    }
     say(mut s, doing, false)
     s.job = .Some(job)
 }
@@ -448,7 +679,12 @@ fn request_job(mut s: State, move job: Job) {
         say(mut s, "Still working on the last action", true)
         return
     }
-    if job is .Act { verb, .. } && verb == "start" {
+    let harmless = match job {
+        .Act { verb, .. } => verb == "start",
+        .Project { verb, .. } => verb == "start",
+        .Remove { .. } | .Prune => false,
+    }
+    if harmless {
         begin(mut s, move job)
         return
     }
@@ -462,6 +698,35 @@ fn act_on_selected(mut s: State, verb: str) {
     request_job(mut s, move job)
 }
 
+/// Asks to remove the selected container, which has to be stopped first.
+fn remove_selected(mut s: State) {
+    if s.table.selected >= s.items.len() { return }
+    let c = s.items[s.table.selected]
+    if c.can_stop() {
+        say(mut s, "${c.name} is still running. Press s to stop it first", true)
+        return
+    }
+    let job: Job = .Remove { id: c.id.clone(), name: c.name.clone() }
+    request_job(mut s, move job)
+}
+
+/// Restarts the selected container's whole Compose project, or stops it if any of it is up, or else
+/// starts it. Stopping wins, because it asks first: on a finished one-off container in a running
+/// project, a start would run that one-off again.
+fn act_on_project(mut s: State, restart: bool) {
+    if s.table.selected >= s.items.len() { return }
+    let c = s.items[s.table.selected]
+    if c.project.is_empty() {
+        say(mut s, "${c.name} is not part of a Compose project", true)
+        return
+    }
+    let up = false
+    for other in s.items { if other.project == c.project && other.can_stop() { up = true } }
+    let verb = if restart { "restart" } else if up { "stop" } else { "start" }
+    let job: Job = .Project { verb: verb.clone(), name: c.project.clone() }
+    request_job(mut s, move job)
+}
+
 fn is_key(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
 
 pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
@@ -470,20 +735,26 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, 'n') { s.ask = .None }
         return .Redraw
     }
+    if s.finding {
+        on_find_key(mut s, ev)
+        return .Redraw
+    }
     let sure = s.quit_asked
     s.quit_asked = false
     if is_key(ev, 'q') {
-        // Unlike a stop or restart, a clean-up needs bdock to stay: it sends more than one request.
-        if s.cleaning && !sure {
+        // One container's stop or restart is a single request, which Docker finishes by itself. A
+        // clean-up or a whole project takes several, so bdock has to stay.
+        if !s.unfinished.is_empty() && !sure {
             s.quit_asked = true
-            say(mut s, "Still cleaning up. Press q again to quit without finishing", true)
+            say(mut s, "Still ${s.unfinished}. Press q again to quit without finishing", true)
             return .Redraw
         }
         return .Quit
     }
     if s.screen is .List {
         if s.lost {
-            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'x') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) {
+            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'R') || is_key(ev, 'x')
+                || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
                 say(mut s, "That container is gone. Press Up or Down to choose another", true)
                 return .Redraw
             }
@@ -501,6 +772,14 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if is_key(ev, 'r') {
             act_on_selected(mut s, "restart")
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_DELETE) {
+            remove_selected(mut s)
+            return .Redraw
+        }
+        if is_key(ev, 'S') || is_key(ev, 'R') {
+            act_on_project(mut s, is_key(ev, 'R'))
             return .Redraw
         }
         if is_key(ev, 'x') {
@@ -527,7 +806,12 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             s.log_lines = []
             s.log_up = 0
             s.log_left = 0
+            s.find = ""
             go(mut s, .Logs, .Logs(id))
+            return .Redraw
+        }
+        if is_key(ev, terminal.KEY_ESCAPE) && !s.note.is_empty() {
+            s.note = ""
             return .Redraw
         }
         if s.table.handle_key(ev, s.items.len(), s.rows) {
@@ -537,6 +821,12 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         return .None
     }
     if is_key(ev, terminal.KEY_ESCAPE) {
+        // On the logs, the first Escape only ends a search.
+        if s.screen is .Logs && !s.find.is_empty() {
+            s.find = ""
+            s.note = ""
+            return .Redraw
+        }
         go(mut s, .List, .List)
         return .Redraw
     }
@@ -546,6 +836,27 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             return .Redraw
         }
         return .None
+    }
+    // Compared as typed text, because some keyboards need Shift for a slash.
+    if typed(ev) is .Some(c) && c == '/' {
+        s.finding = true
+        s.find_text = ""
+        return .Redraw
+    }
+    if !s.find.is_empty() && (is_key(ev, 'n') || is_key(ev, 'N')) {
+        let older = is_key(ev, 'n')
+        let hit: Option<u64> = .None
+        if !older {
+            hit = nearest(s, s.find_at + 1, false)
+        } else if s.find_at > 0 {
+            hit = nearest(s, s.find_at - 1, true)
+        }
+        if hit is .Some(at) {
+            show_found(mut s, at)
+        } else {
+            say(mut s, if older { "No older line with ${s.find}" } else { "No newer line with ${s.find}" }, true)
+        }
+        return .Redraw
     }
     let total = s.log_lines.len()
     let most = if total > s.rows { total - s.rows } else { 0 }
@@ -582,12 +893,20 @@ fn measure(sock: str) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } 
     try { .Measured(bdock.docker.disk(sock)?) } catch { bdock.docker.Failed { message } => .Unmeasured(message) }
 }
 
-fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
     try {
         match job {
             .Act { verb, id, name } => {
                 bdock.docker.act(sock, verb, id)?
                 .Done("$name: $verb finished")
+            }
+            .Remove { id, name } => {
+                bdock.docker.remove(sock, id)?
+                .Done("Removed $name")
+            }
+            .Project { verb, name } => {
+                bdock.docker.act_on_project(sock, verb, name)?
+                .Done("All of $name: $verb finished")
             }
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
         }
@@ -650,7 +969,7 @@ fn refresher(
 
 fn worker(
     sock: str, jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
     while true {
         let job = jobs.recv() catch { _ => return }
         if inbox.send(work(sock, job)) is .Err(_) { return }
