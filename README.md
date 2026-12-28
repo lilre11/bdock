@@ -52,9 +52,12 @@ MEM is the memory it uses, without the file cache the kernel can free at any tim
 | Up, Down | Choose a container |
 | `s` | Start it, or stop it after asking |
 | `r` | Restart it, after asking |
+| `x` | Open a shell in it: bash if it has one, otherwise sh. Type exit to come back |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `d` | Show disk use. Then `p` cleans up, after asking |
 | Esc, `q` | Go back, quit |
+
+The shell runs the `docker` command, which `setup.sh` installs, on the same socket as bdock.
 
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
@@ -71,7 +74,7 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 - **Keep projects inside Ubuntu**, such as in `~/projects`. Files under `/mnt/c` are much slower.
 - **Keep-running uses memory** until you run `wsl --shutdown`, which also stops your containers. Delete
   the two timeout lines from `%USERPROFILE%\.wslconfig` to undo it.
-- **Not there yet:** a shell into a container, ARM.
+- **Not there yet:** ARM.
 
 ## Build it yourself
 

@@ -403,3 +403,91 @@ test "a reading leaves the selection and the offline message alone" {
     let _ = update(mut t, .Loaded([]))
     assert t.items[t.table.selected].id == "b2"
 }
+
+test "x on a running container closes the screen for a shell in it" {
+    let s = two()
+    let action = on_key(mut s, key('x'))
+    assert action is .Quit
+    assert s.shell is .Some(sh) && sh.id == "a1" && sh.name == "web"
+}
+
+test "x on a stopped container says so and keeps the screen" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let action = on_key(mut s, key('x'))
+    assert !(action is .Quit)
+    assert s.shell is .None
+    assert s.note.contains("db is not running")
+    assert s.note_bad
+}
+
+test "x on a lost selection opens no shell" {
+    let s = two()
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited")]))
+    assert s.lost
+    let action = on_key(mut s, key('x'))
+    assert !(action is .Quit)
+    assert s.shell is .None
+    assert s.note.contains("That container is gone")
+}
+
+test "x does nothing in a dialog or on the log screen" {
+    let s = two()
+    let _ = on_key(mut s, key('s'))
+    assert s.ask is .Some(_)
+    let action = on_key(mut s, key('x'))
+    assert !(action is .Quit)
+    assert s.shell is .None
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.screen is .Logs
+    let action2 = on_key(mut s, key('x'))
+    assert !(action2 is .Quit)
+    assert s.shell is .None
+}
+
+test "the list shows the x shell hint" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("shell")
+}
+
+test "the shell command keeps to bdock's socket and the chosen container" {
+    let argv = shell_argv("/var/run/docker.sock", "a1")
+    assert argv.len() == 9
+    assert argv[0] == "docker"
+    assert argv[1] == "-H"
+    assert argv[2] == "unix:///var/run/docker.sock"
+    assert argv[3] == "exec"
+    assert argv[4] == "-it"
+    assert argv[5] == "a1"
+    assert argv[6] == "sh"
+    assert argv[7] == "-c"
+    assert argv[8].contains("exec bash")
+    assert shell_argv("/tmp/x.sock", "b2")[2] == "unix:///tmp/x.sock"
+    assert shell_argv("/tmp/x.sock", "b2")[5] == "b2"
+}
+
+test "only a missing shell counts as a bad end" {
+    for code in [0u8, 1, 130] {
+        let (text, bad) = shell_note("web", .Code(code))
+        assert text == "Shell in web closed"
+        assert !bad
+    }
+    for code in [126u8, 127] {
+        let (text, bad) = shell_note("web", .Code(code))
+        assert text == "web has no shell (sh)"
+        assert bad
+    }
+    let (text, bad) = shell_note("web", .Signal(9))
+    assert text == "Shell in web closed"
+    assert !bad
+    let (_, bad2) = shell_note("web", .Unknown)
+    assert !bad2
+}
+
+test "an empty BDOCK_SOCKET falls back to the default socket" {
+    assert socket_from("") == "/var/run/docker.sock"
+    assert socket_from("/tmp/x.sock") == "/tmp/x.sock"
+}

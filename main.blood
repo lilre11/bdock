@@ -18,6 +18,13 @@ pub enum Job {
     Prune
 }
 
+/// A container to open a shell in. Like `Job`, it names its container, so a changing list cannot
+/// redirect it.
+pub struct Shell {
+    pub id: str
+    pub name: str
+}
+
 pub enum Msg {
     Listed { items: Vec<bdock.docker.Container> }
     Logged { id: str, lines: Vec<str> }
@@ -92,6 +99,8 @@ pub struct State {
     /// Work for the background tasks, sent after each event.
     pub watch: Option<Watch> = .None
     pub job: Option<Job> = .None
+    /// A shell to open once the screen has closed.
+    pub shell: Option<Shell> = .None
 }
 
 // ---- Drawing
@@ -260,7 +269,7 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
     match s.screen {
         .List => [
-            hint("s", "start/stop"), hint("r", "restart"), hint("enter", "logs"),
+            hint("s", "start/stop"), hint("r", "restart"), hint("x", "shell"), hint("enter", "logs"),
             hint("d", "disk"), hint("q", "quit"),
         ],
         .Logs => [hint("arrows", "scroll"), hint("end", "follow"), hint("esc", "back"), hint("q", "quit")],
@@ -474,7 +483,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     }
     if s.screen is .List {
         if s.lost {
-            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) {
+            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'x') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) {
                 say(mut s, "That container is gone. Press Up or Down to choose another", true)
                 return .Redraw
             }
@@ -493,6 +502,17 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         if is_key(ev, 'r') {
             act_on_selected(mut s, "restart")
             return .Redraw
+        }
+        if is_key(ev, 'x') {
+            if s.table.selected >= s.items.len() { return .None }
+            let c = s.items[s.table.selected]
+            if !c.running() {
+                say(mut s, "${c.name} is not running. Press s to start it", true)
+                return .Redraw
+            }
+            s.shell = .Some(Shell { id: c.id.clone(), name: c.name.clone() })
+            // Close the screen; run_screens opens the shell and then the screen again.
+            return .Quit
         }
         if is_key(ev, 'd') {
             s.disk = .None
@@ -664,6 +684,46 @@ pub fn ls_line(c: bdock.docker.Container) -> str {
     "$name\t$image\t$status\t$ports\t$project\n"
 }
 
+/// The command that opens a shell in container `id`: bash if it has one, otherwise sh. `-H` keeps it
+/// on bdock's socket, whatever the user's `docker context` says.
+pub fn shell_argv(sock: str, id: str) -> Vec<str> {
+    [
+        "docker", "-H", "unix://$sock", "exec", "-it", id.clone(), "sh", "-c",
+        "if command -v bash >/dev/null 2>&1; then exec bash; fi; exec sh",
+    ]
+}
+
+/// The note after a shell in `name` ended, and whether it is bad. A shell exits with its last
+/// command's code, so only 126 and 127, which `docker exec` gives when there is no `sh`, count.
+pub fn shell_note(name: str, exit: std.sys.Exit) -> (str, bool) {
+    if exit is .Code(code) && (code == 126 || code == 127) { return ("$name has no shell (sh)", true) }
+    ("Shell in $name closed", false)
+}
+
+/// Opens a shell in `sh` on this terminal and waits for it to end. bdock's screen must be closed.
+fn open_shell(sock: str, sh: Shell) -> (str, bool) needs { std.sys.Process, std.sys.Stdio } {
+    let name = one_line(sh.name)
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in shell_argv(sock, sh.id) {
+        let b = std.bytes.Bytes.new()
+        b.push_str(a)
+        argv.push(move b)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    try {
+        std.sys.Stdio.write_out("bdock: shell in $name. Type exit to return.\n")?
+        shell_note(name, std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            ("The docker command is missing. Install it: sudo apt install docker.io", true)
+        } else {
+            ("Could not open a shell: ${kind.message()}", true)
+        },
+    }
+}
+
 /// `bdock ls`: prints the containers and exits, for scripts and quick checks.
 fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     try {
@@ -680,11 +740,26 @@ fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock,
 
 fn run_app(sock: str) -> u8
     needs {
-        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks,
-        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals,
+        std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+    // Ctrl-C and Ctrl-\ in a shell must reach the shell, not end bdock, which waits on the same
+    // terminal. Watching them holds them back from every thread started after this, and std clears
+    // that again in each child it spawns. bdock never reads the watcher: its screen takes those keys
+    // as keys, so only a signal from outside lands here and is dropped.
+    let calm = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit]) catch { _ => return run_screens(sock) }
+    let code = run_screens(sock)
+    let _ = try std.sys.SignalWatcher.close(move calm)
+    code
+}
+
+/// Runs the screen, and a shell between two runs of it, until the user quits.
+fn run_screens(sock: str) -> u8
+    needs {
+        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc,
+        std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     let config = tui.RunConfig { title: "bdock" }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(64)
@@ -702,20 +777,32 @@ fn run_app(sock: str) -> u8
         let a = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { refresher(sock, watches, inbox, waker) } }
         let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { worker(sock, jobs, inbox, waker) } }
         let c = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { measurer(sock, measures, inbox, waker) } }
-        status = tui.run(
-            mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg =>
-                let action = update(mut s, move msg)
-                hand_over(mut s, watches, jobs, measures)
-                action
-            },
-            { mut s, ev, _ =>
-                let action = on_key(mut s, ev)
-                hand_over(mut s, watches, jobs, measures)
-                action
-            },
-        )
+        // The background tasks and their channels outlive each run of the screen, which keeps the
+        // selection, notes and readings. tui wants a new Runtime for every run.
+        while true {
+            let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            status = tui.run(
+                mut rt, mut state, config, wake, inbox,
+                { mut s, mut v => draw(mut s, mut v) },
+                { mut s, move msg =>
+                    let action = update(mut s, move msg)
+                    hand_over(mut s, watches, jobs, measures)
+                    action
+                },
+                { mut s, ev, _ =>
+                    let action = on_key(mut s, ev)
+                    hand_over(mut s, watches, jobs, measures)
+                    action
+                },
+            )
+            if status != 0 { break }
+            let .Some(sh) = std.mem.take(mut state.shell) else { break }
+            let (text, bad) = open_shell(sock, sh)
+            say(mut state, text, bad)
+            // Show the list as it is now, instead of on the next timer.
+            state.watch = .Some(.List)
+            hand_over(mut state, watches, jobs, measures)
+        }
         // Leave now: a background task may be waiting on a slow or stuck Docker, and joining it would
         // keep the window open. Docker finishes any stop or restart it has already received.
         std.os.exit(if status == 0 { 0 } else { 1 })
@@ -741,6 +828,12 @@ fn hand_over(
     if std.mem.take(mut s.job) is .Some(j) { let _ = jobs.try_send(move j) }
 }
 
+/// The socket to use for a BDOCK_SOCKET of `given`. An empty one falls back to the default socket
+/// instead of naming no socket.
+pub fn socket_from(given: str) -> str {
+    if given.is_empty() { bdock.docker.SOCKET.clone() } else { given.clone() }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
@@ -748,8 +841,7 @@ pub fn main() -> u8 {
     } {
         let args = std.os.args()
         // An empty BDOCK_SOCKET falls back to the default socket instead of naming no socket.
-        let given = std.sys.Env.var("BDOCK_SOCKET") ?? ""
-        let sock = if given.is_empty() { bdock.docker.SOCKET } else { given }
+        let sock = socket_from(std.sys.Env.var("BDOCK_SOCKET") ?? "")
         if args.is_empty() { return run_app(sock) }
         if args.len() == 1 && args[0] == "ls" { return print_list(sock) }
         std.sys.Stdio.eprintln("usage: bdock        open the app\n       bdock ls     print the containers")
