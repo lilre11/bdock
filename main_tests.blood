@@ -858,7 +858,120 @@ test "the o web hint shows for a published port and keeps q quit in 80 columns" 
     assert !app.contains("o web")
     let wide = tui.TestApp.new<Msg>(100, 24)
     wide.draw { mut v => draw(mut p, mut v) }
-    assert wide.contains("S/R project") && wide.contains("o web") && wide.contains("q quit")
+    assert wide.contains("S/R/D project") && wide.contains("o web") && wide.contains("q quit")
     let _ = on_key(mut p, key('o'))
     assert p.job is .Some(.Open { url, .. }) && url == "http://localhost:8080"
+}
+
+test "D removes a project that is all stopped after a yes" {
+    let s = shop("exited")
+    let _ = on_key(mut s, key('D'))
+    assert s.job is .None
+    assert s.ask is .Some(.Project { verb, name }) && verb == "down" && name == "shop"
+    let app = tui.TestApp.new<Msg>(100, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Remove all of shop?")
+    let _ = on_key(mut s, key('y'))
+    assert s.ask is .None
+    assert s.job is .Some(.Project { verb, name }) && verb == "down" && name == "shop"
+    assert s.busy
+    assert s.note == "Removing all of shop..."
+    let _ = update(mut s, .Done("Removed all of shop"))
+    assert !s.busy && !s.note_bad
+    assert s.note == "Removed all of shop"
+}
+
+test "D refuses a project that still runs, even from a stopped container in it" {
+    let s = shop("running")
+    assert s.items[s.table.selected].name == "db"
+    let _ = on_key(mut s, key('D'))
+    assert s.ask is .None && s.job is .None
+    assert s.note == "shop is still running. Press S to stop it first" && s.note_bad
+}
+
+test "D does nothing without a project, on a lost selection, or off the list" {
+    let s = shop("exited")
+    for _ in 0..2 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    let _ = on_key(mut s, key('D'))
+    assert s.ask is .None && s.job is .None
+    assert s.note == "solo is not part of a Compose project"
+    let _ = update(mut s, .Listed([in_project("a1", "web", "shop")]))
+    let _ = on_key(mut s, key('D'))
+    assert s.ask is .None && s.job is .None
+    assert s.note.contains("That container is gone")
+    let logs = shop("exited")
+    let _ = on_key(mut logs, key(terminal.KEY_ENTER))
+    assert logs.screen is .Logs
+    let _ = on_key(mut logs, key('D'))
+    assert logs.ask is .None && logs.job is .None
+    let disk = shop("exited")
+    let _ = on_key(mut disk, key('d'))
+    assert disk.screen is .Disk
+    let _ = on_key(mut disk, key('D'))
+    assert disk.ask is .None && disk.job is .None
+    let none = State {}
+    let _ = on_key(mut none, key('D'))
+    assert none.ask is .None && none.job is .None
+}
+
+test "no cancels D, and D in another dialog does not answer it" {
+    let s = shop("exited")
+    let _ = on_key(mut s, key('D'))
+    let _ = on_key(mut s, key('n'))
+    assert s.ask is .None && s.job is .None
+    let _ = on_key(mut s, key('r'))
+    let _ = on_key(mut s, key('D'))
+    assert s.job is .None
+    assert s.ask is .Some(.Act { verb, .. }) && verb == "restart"
+}
+
+test "D waits for the last action, and q while it runs needs a second q" {
+    let s = shop("exited")
+    let _ = on_key(mut s, key('S'))
+    assert s.busy
+    let _ = on_key(mut s, key('D'))
+    assert s.ask is .None && s.note == "Still working on the last action"
+    let _ = update(mut s, .Done("All of shop: start finished"))
+    let _ = on_key(mut s, key('D'))
+    let _ = on_key(mut s, key('y'))
+    assert on_key(mut s, key('q')) is .Redraw
+    assert s.note.contains("Still working on all of shop. Press q again")
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "the project command for D is compose down on bdock's socket" {
+    let argv = bdock.docker.project_argv("/tmp/d.sock", "down", "shop")
+    assert argv[argv.len() - 1] == "down"
+    assert argv.contains("--project-name=shop") && argv.contains("unix:///tmp/d.sock")
+    assert !argv.contains("-v")
+}
+
+test "S/R/D shows when it fits next to del remove, and q quit always stays" {
+    let keys: Vec<str> = ["exited", "running"]
+    for state in keys {
+        let s = shop(state)
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("S/R project") && !app.contains("S/R/D") && app.contains("q quit")
+        // The running web too, so the hint does not change with the selection.
+        let _ = on_key(mut s, key(terminal.KEY_DOWN))
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("S/R project") && !app.contains("S/R/D") && app.contains("q quit")
+        let wide = tui.TestApp.new<Msg>(82, 24)
+        wide.draw { mut v => draw(mut s, mut v) }
+        assert wide.contains("S/R/D project") && wide.contains("q quit")
+        let _ = on_key(mut s, key(terminal.KEY_UP))
+        wide.draw { mut v => draw(mut s, mut v) }
+        assert wide.contains("S/R/D project") && wide.contains("del remove") && wide.contains("q quit")
+    }
+    let plain = two()
+    let app = tui.TestApp.new<Msg>(120, 24)
+    app.draw { mut v => draw(mut plain, mut v) }
+    assert !app.contains("project")
+}
+
+test "small d still opens the disk screen" {
+    let s = shop("exited")
+    let _ = on_key(mut s, key('d'))
+    assert s.screen is .Disk && s.ask is .None
 }

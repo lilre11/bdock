@@ -317,11 +317,11 @@ fn hints_width(keys: Vec<tui.kit.KeyHint>) -> u64 {
     w
 }
 
-fn list_hints(s: State, web: bool) -> Vec<tui.kit.KeyHint> {
+/// The list's hints. `with_d` names D among the project keys; `down` shows del remove instead of
+/// x shell, since a shell needs a running container and removing needs a stopped one.
+fn list_hints(s: State, web: bool, with_d: bool, down: bool) -> Vec<tui.kit.KeyHint> {
     let keys: Vec<tui.kit.KeyHint> = [hint("s", "start/stop"), hint("r", "restart")]
-    if has_projects(s.items) { keys.push(hint("S/R", "project")) }
-    // A shell needs a running container and removing needs a stopped one, so one hint is enough.
-    let down = !s.lost && s.table.selected < s.items.len() && !s.items[s.table.selected].can_stop()
+    if has_projects(s.items) { keys.push(hint(if with_d { "S/R/D" } else { "S/R" }, "project")) }
     keys.push(if down { hint("del", "remove") } else { hint("x", "shell") })
     if web { keys.push(hint("o", "web")) }
     keys.push(hint("enter", "logs"))
@@ -334,12 +334,16 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
     match s.screen {
         .List => {
-            let web = !s.lost && s.table.selected < s.items.len() && s.items[s.table.selected].running()
-                && !web_ports(s.items[s.table.selected].ports).is_empty()
-            let keys = list_hints(s, web)
-            // The row has a column of padding on each side. Next to S/R project, o web does not fit in
-            // 80 columns; leave it out there rather than cut off q quit. The key still works.
-            if web && hints_width(keys) + 2 > s.cols { list_hints(s, false) } else { keys }
+            let ok = !s.lost && s.table.selected < s.items.len()
+            let down = ok && !s.items[s.table.selected].can_stop()
+            let web = ok && s.items[s.table.selected].running() && !web_ports(s.items[s.table.selected].ports).is_empty()
+            // The row has a column of padding on each side, and q quit must not be cut off. S/R/D
+            // shows only if it fits next to del remove, the longest hint in its place, so that it does
+            // not come and go with the selection; in 80 columns it does not. Next to the project keys,
+            // o web does not fit in 80 columns either. The keys still work.
+            let with_d = hints_width(list_hints(s, false, true, true)) + 2 <= s.cols
+            let keys = list_hints(s, web, with_d, down)
+            if web && hints_width(keys) + 2 > s.cols { list_hints(s, false, with_d, down) } else { keys }
         }
         .Logs => if s.finding {
             [hint("enter", "find"), hint("esc", "cancel")]
@@ -387,6 +391,8 @@ fn question(job: Job) -> (str, str, str) {
             let who = one_line(name)
             if verb == "restart" {
                 ("Restart all of $who?", "Every container in this Compose project goes offline for a moment, and finished ones run again. Work they have not saved yet may be lost.", "Restart")
+            } else if verb == "down" {
+                ("Remove all of $who?", "Deletes every container in this Compose project, any files kept only inside them, and the networks Compose made for it. Volumes and images are kept. This cannot be undone.", "Remove")
             } else {
                 ("Stop all of $who?", "Every container in this Compose project goes offline until you start it again, and work they have not saved yet may be lost.", "Stop")
             }
@@ -669,6 +675,7 @@ fn doing_text(verb: str, who: str) -> str {
     match verb {
         "stop" => "Stopping $who...",
         "restart" => "Restarting $who...",
+        "down" => "Removing $who...",
         _ => "Starting $who...",
     }
 }
@@ -800,6 +807,25 @@ fn act_on_project(mut s: State, restart: bool) {
     request_job(mut s, move job)
 }
 
+/// Asks to remove the selected container's whole Compose project, which has to be stopped first:
+/// `docker compose down` would stop a running one too, and that should take its own step.
+fn remove_project(mut s: State) {
+    if s.table.selected >= s.items.len() { return }
+    let c = s.items[s.table.selected]
+    if c.project.is_empty() {
+        say(mut s, "${c.name} is not part of a Compose project", true)
+        return
+    }
+    for other in s.items {
+        if other.project == c.project && other.can_stop() {
+            say(mut s, "${c.project} is still running. Press S to stop it first", true)
+            return
+        }
+    }
+    let job: Job = .Project { verb: "down", name: c.project.clone() }
+    request_job(mut s, move job)
+}
+
 fn is_key(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
 
 pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
@@ -826,7 +852,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     }
     if s.screen is .List {
         if s.lost {
-            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'R') || is_key(ev, 'x')
+            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'R') || is_key(ev, 'D') || is_key(ev, 'x')
                 || is_key(ev, 'o') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
                 say(mut s, "That container is gone. Press Up or Down to choose another", true)
                 return .Redraw
@@ -853,6 +879,10 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if is_key(ev, 'S') || is_key(ev, 'R') {
             act_on_project(mut s, is_key(ev, 'R'))
+            return .Redraw
+        }
+        if is_key(ev, 'D') {
+            remove_project(mut s)
             return .Redraw
         }
         if is_key(ev, 'x') {
@@ -999,7 +1029,7 @@ fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.C
             }
             .Project { verb, name } => {
                 bdock.docker.act_on_project(sock, verb, name)?
-                .Done("All of $name: $verb finished")
+                if verb == "down" { .Done("Removed all of $name") } else { .Done("All of $name: $verb finished") }
             }
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
             .Open { url, opened } => open_page(url, opened),

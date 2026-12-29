@@ -261,10 +261,10 @@ pub fn remove(sock: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clo
 
 // ---- Compose projects
 
-/// The command that does `verb` (`start`, `stop` or `restart`) to a whole Compose project. Compose
-/// finds the containers by their labels, so it needs no compose file, and it follows their order: a
-/// database starts before what depends on it. `-H` keeps it on bdock's socket. `--progress quiet`
-/// leaves only errors in the output.
+/// The command that does `verb` (`start`, `stop`, `restart` or `down`) to a whole Compose project.
+/// Compose finds the containers by their labels, so it needs no compose file, and it follows their
+/// order: a database starts before what depends on it. `-H` keeps it on bdock's socket.
+/// `--progress quiet` leaves only errors in the output.
 pub fn project_argv(sock: str, verb: str, project: str) -> Vec<str> {
     ["docker", "-H", "unix://$sock", "compose", "--progress", "quiet", "--project-name=$project", verb.clone()]
 }

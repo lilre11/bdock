@@ -56,6 +56,7 @@ A status is green while its container runs, and red when its health check is fai
 | `r` | Restart it, after asking |
 | `S` | Stop its whole Compose project after asking, or start it if none of it is running |
 | `R` | Restart its whole Compose project, after asking |
+| `D` | Remove its whole Compose project for good, after asking: its containers and the networks Compose made. All of it has to be stopped, and volumes and images are kept |
 | Del | Remove it for good, after asking. It has to be stopped, and its volumes are kept |
 | `x` | Open a shell in it: bash if it has one, otherwise sh. Type exit to come back |
 | `o` | Open its published port in your Windows browser, at http://localhost. With more than one, the lowest |
@@ -77,7 +78,8 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
 - **Clean-up is careful on purpose.** It removes only untagged images that no container uses, and build
   cache. Unlike `docker system prune`, it keeps stopped containers, because one may hold the only copy
-  of its data, and networks, because a stopped container can't start again without its own.
+  of its data, and networks, because a stopped container can't start again without its own. To remove
+  a finished Compose project's containers and networks, stop it with `S` and press `D`.
 - **Docker access is powerful.** Anyone in the `docker` group effectively has root inside that Ubuntu, and
   Ubuntu can normally reach your Windows files. This is true of any Docker setup like this one. Only run
   images you trust.
