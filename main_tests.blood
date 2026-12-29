@@ -390,11 +390,11 @@ test "the project keys are shown only when there is a project, and fit in 80 col
     let s = shop("running")
     let app = tui.TestApp.new<Msg>(80, 20)
     app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("S/R project") && app.contains("q quit")
+    assert app.contains("S/R/D project") && app.contains("q quit")
     let plain = two()
     let other = tui.TestApp.new<Msg>(80, 20)
     other.draw { mut v => draw(mut plain, mut v) }
-    assert !other.contains("S/R project")
+    assert !other.contains("project")
 }
 
 test "Del removes a stopped container after a yes, and refuses one that is up" {
@@ -434,7 +434,7 @@ test "a stopped container's hint is remove, a running one's is shell" {
     // The longest set of hints still fits.
     let p = shop("running")
     app.draw { mut v => draw(mut p, mut v) }
-    assert app.contains("S/R project") && app.contains("del remove") && app.contains("q quit")
+    assert app.contains("S/R/D project") && app.contains("del remove") && app.contains("q quit")
 }
 
 test "text wraps between words, and a long word is cut" {
@@ -776,6 +776,8 @@ test "web ports are the published ones, lowest first and each once" {
     assert web_ports("9229->9229, 3000->3000, 5432") == [3000u64, 9229]
     assert web_ports("") == none
     assert web_ports("80, 443") == none
+    assert web_ports("53->53/udp, 853/udp") == none
+    assert web_ports("53->53/udp, 8053->80") == [8053u64]
     assert web_ports("3000->3000, 3000->3001, 0->80, x->80") == [3000u64]
 }
 
@@ -849,12 +851,12 @@ test "the o web hint shows for a published port and keeps q quit in 80 columns" 
     let _ = on_key(mut s, key(terminal.KEY_DOWN))
     app.draw { mut v => draw(mut s, mut v) }
     assert !app.contains("o web")
-    // Next to S/R project there is no room for o web in 80 columns, so q quit stays whole.
+    // Next to S/R/D project there is no room for o web in 80 columns, so q quit stays whole.
     let p = shop("running")
     let _ = on_key(mut p, key(terminal.KEY_DOWN))
     assert p.items[p.table.selected].name == "web"
     app.draw { mut v => draw(mut p, mut v) }
-    assert app.contains("S/R project") && app.contains("x shell") && app.contains("q quit")
+    assert app.contains("S/R/D project") && app.contains("x shell") && app.contains("q quit")
     assert !app.contains("o web")
     let wide = tui.TestApp.new<Msg>(100, 24)
     wide.draw { mut v => draw(mut p, mut v) }
@@ -946,23 +948,23 @@ test "the project command for D is compose down on bdock's socket" {
     assert !argv.contains("-v")
 }
 
-test "S/R/D shows when it fits next to del remove, and q quit always stays" {
+test "next to the project keys, r restart shows only where it fits, and q quit always stays" {
     let keys: Vec<str> = ["exited", "running"]
     for state in keys {
         let s = shop(state)
         let app = tui.TestApp.new<Msg>(80, 24)
         app.draw { mut v => draw(mut s, mut v) }
-        assert app.contains("S/R project") && !app.contains("S/R/D") && app.contains("q quit")
+        assert app.contains("S/R/D project") && !app.contains("r restart") && app.contains("q quit")
         // The running web too, so the hint does not change with the selection.
         let _ = on_key(mut s, key(terminal.KEY_DOWN))
         app.draw { mut v => draw(mut s, mut v) }
-        assert app.contains("S/R project") && !app.contains("S/R/D") && app.contains("q quit")
-        let wide = tui.TestApp.new<Msg>(82, 24)
+        assert app.contains("S/R/D project") && !app.contains("r restart") && app.contains("q quit")
+        let wide = tui.TestApp.new<Msg>(90, 24)
         wide.draw { mut v => draw(mut s, mut v) }
-        assert wide.contains("S/R/D project") && wide.contains("q quit")
+        assert wide.contains("S/R/D project") && wide.contains("r restart") && wide.contains("q quit")
         let _ = on_key(mut s, key(terminal.KEY_UP))
         wide.draw { mut v => draw(mut s, mut v) }
-        assert wide.contains("S/R/D project") && wide.contains("del remove") && wide.contains("q quit")
+        assert wide.contains("r restart") && wide.contains("del remove") && wide.contains("q quit")
     }
     let plain = two()
     let app = tui.TestApp.new<Msg>(120, 24)
@@ -1255,9 +1257,8 @@ test "Esc and d again start on the volumes, at the top of both" {
     assert s.ask is .Some(.Image { id, .. }) && id == "sha256:p1"
 }
 
-test "i and v do nothing on the list" {
+test "v does nothing on the list" {
     let s = two()
-    assert on_key(mut s, key('i')) is .None
     assert on_key(mut s, key('v')) is .None
     assert s.screen is .List && !s.disk_images
     assert s.ask is .None && s.job is .None
@@ -1276,20 +1277,20 @@ test "the image view lists the images no container uses in 80 columns" {
     assert app.contains("supabase/postgres:15.1.0.147") && app.contains("1.1 GB")
     assert app.contains("node:20") && app.contains("350.0 MB")
     assert app.contains("<none> 3f9c0a1b2c3d") && app.contains("12.0 MB")
-    assert app.contains("del remove image  v volumes  p clean up  esc back  q quit")
+    assert app.contains("del remove image  v volumes  p clean up  esc back  ? keys  q quit")
     let none = on_images([])
     let other = tui.TestApp.new<Msg>(80, 24)
     other.draw { mut v => draw(mut none, mut v) }
     assert other.contains("Every image is used by a container.")
-    assert !other.contains("del") && other.contains("v volumes  p clean up  esc back  q quit")
+    assert !other.contains("del") && other.contains("v volumes  p clean up  esc back  ? keys  q quit")
     let vols = on_disk(old_volumes())
     let third = tui.TestApp.new<Msg>(80, 24)
     third.draw { mut v => draw(mut vols, mut v) }
-    assert third.contains("del remove volume  i images  p clean up  esc back  q quit")
+    assert third.contains("del remove volume  i images  p clean up  esc back  ? keys  q quit")
     let empty = on_disk([])
     let fourth = tui.TestApp.new<Msg>(80, 24)
     fourth.draw { mut v => draw(mut empty, mut v) }
-    assert fourth.contains("i images  p clean up  esc back  q quit") && !fourth.contains("del")
+    assert fourth.contains("i images  p clean up  esc back  ? keys  q quit") && !fourth.contains("del")
 }
 
 test "a long image list scrolls and keeps the chosen image on screen" {
@@ -1535,4 +1536,231 @@ test "the / find hint shows only where the other hints leave room" {
     let wide = tui.TestApp.new<Msg>(110, 20)
     wide.draw { mut v => draw(mut s, mut v) }
     assert wide.contains("/ find") && wide.contains("S/R/D project") && wide.contains("q quit")
+}
+
+/// Details of a container that is up and has nothing special.
+fn plain_details() -> bdock.docker.Details {
+    bdock.docker.Details {
+        state: "running", exit_code: 0, out_of_memory: false, error: "", policy: "never", restarts: 0,
+        image: "nginx", health: .None, mounts: [], networks: [],
+    }
+}
+
+/// `label|text`, with `!` in front of the red ones.
+fn flat(lines: Vec<Line>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines { out.push("${if l.bad { "!" } else { "" }}${l.label}|${l.text}") }
+    out
+}
+
+test "o does not open a UDP port" {
+    let dns = box_of("a1", "dns", "running")
+    dns.ports = "53->53/udp"
+    let s = State {}
+    let _ = update(mut s, .Listed([dns]))
+    let app = tui.TestApp.new<Msg>(120, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("53->53/udp") && !app.contains("o web")
+    let _ = on_key(mut s, key('o'))
+    assert s.job is .None && s.note == "dns publishes no port to open"
+}
+
+test "i shows the details of the selected container, and Esc goes back" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('i'))
+    assert s.screen is .Details
+    assert s.watch is .Some(.Details(id)) && id == "b2"
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Details  db") && app.contains("Loading details...")
+    // A late answer about another container is not shown.
+    let _ = update(mut s, .Detailed { id: "a1", details: plain_details() })
+    assert s.details is .None
+    let d = plain_details()
+    d.state = "exited"
+    d.exit_code = 1
+    d.networks = ["shop_default"]
+    let _ = update(mut s, .Detailed { id: "b2", details: d })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("exited, exit code 1") && app.contains("shop_default") && app.contains("? keys")
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.screen is .List && s.watch is .Some(.List)
+}
+
+test "i on a lost selection or an empty list opens nothing" {
+    let s = two()
+    let _ = update(mut s, .Listed([box_of("b2", "db", "exited")]))
+    assert s.lost
+    let _ = on_key(mut s, key('i'))
+    assert s.screen is .List && s.note.contains("That container is gone")
+    let none = State {}
+    let _ = on_key(mut none, key('i'))
+    assert none.screen is .List
+}
+
+test "an action that ends keeps the details fresh, and Docker's errors show there" {
+    let s = two()
+    let _ = on_key(mut s, key('r'))
+    let _ = on_key(mut s, key('y'))
+    let _ = on_key(mut s, key('i'))
+    let _ = update(mut s, .Done("web: restart finished"))
+    assert s.watch is .Some(.Details(id)) && id == "a1"
+    let _ = update(mut s, .Offline("No such container: a1"))
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("No such container")
+}
+
+test "the details say why a container failed, in red" {
+    let d = plain_details()
+    d.state = "exited"
+    d.exit_code = 137
+    d.out_of_memory = true
+    d.error = "port is already allocated"
+    d.policy = "unless stopped"
+    d.restarts = 3
+    let check = bdock.docker.Check { code: 7, output: "curl: (7) Failed to connect\n\nretry\x1b[2J later\n" }
+    d.health = .Some(bdock.docker.Health { status: "unhealthy", streak: 12, last: .Some(check) })
+    d.mounts = ["pgdata -> /data", "/conf -> /conf (read-only)"]
+    let lines = flat(detail_lines(d, 78))
+    assert lines[0] == "!State|exited, exit code 137, ran out of memory"
+    assert lines[1] == "!Error|port is already allocated"
+    assert lines[2] == "Restarts|unless stopped, restarted 3 times"
+    assert lines[3] == "!Health|unhealthy, 12 failed checks in a row"
+    assert lines[4] == "!Last check|failed, exit code 7"
+    assert lines[5] == "|curl: (7) Failed to connect"
+    // Control codes in the output cannot reach the terminal.
+    assert !lines[6].contains("\x1b")
+    assert lines[7] == "Image|nginx"
+    assert lines[8] == "Mounts|pgdata -> /data"
+    assert lines[9] == "|/conf -> /conf (read-only)"
+}
+
+test "a running or stopped container without trouble shows nothing red" {
+    let d = plain_details()
+    let want: Vec<str> = ["State|running", "Restarts|never", "Health|no health check", "Image|nginx"]
+    assert flat(detail_lines(d, 78)) == want
+    for code in [0i64, 137, 143] {
+        d.state = "exited"
+        d.exit_code = code
+        assert flat(detail_lines(d, 78))[0] == "State|exited, exit code $code"
+    }
+    d.state = "created"
+    d.exit_code = 0
+    assert flat(detail_lines(d, 78))[0] == "State|created"
+    d.exit_code = 127
+    assert flat(detail_lines(d, 78))[0] == "!State|created, exit code 127"
+}
+
+test "long details wrap, and the arrow keys scroll to their end and no further" {
+    let s = two()
+    let _ = on_key(mut s, key('i'))
+    let d = plain_details()
+    for i in 0..30 { d.mounts.push("volume$i -> /data/$i") }
+    let _ = update(mut s, .Detailed { id: "a1", details: d.clone() })
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("State") && !app.contains("volume29") && app.contains("arrows scroll")
+    let _ = on_key(mut s, key(terminal.KEY_END))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("volume29") && !app.contains("State")
+    let end = s.detail_top
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    assert s.detail_top == end
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    assert s.detail_top == end - 1
+    let _ = on_key(mut s, key(terminal.KEY_HOME))
+    assert s.detail_top == 0
+    d.image = "word ".repeat(40)
+    for l in detail_lines(d, 40) { assert std.text.str_width(l.text) <= 28 }
+}
+
+test "? shows every key of the list in 80 by 24, with the version" {
+    let s = shop("running")
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("? keys")
+    let _ = on_key(mut s, key('?'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("bdock $VERSION")
+    let lines = help_lines(.List, 78)
+    for l in lines {
+        // Every line has a key, so none of the texts wraps.
+        assert !l.label.is_empty()
+        assert app.contains(l.text)
+    }
+    assert !app.contains("arrows scroll")
+}
+
+test "? closes with ? or Esc and leaves its screen as it was" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    s.watch = .None
+    let ways: Vec<u32> = ['?', terminal.KEY_ESCAPE]
+    for close in ways {
+        let _ = on_key(mut s, key('?'))
+        assert s.help && s.watch is .None
+        // Lines still arrive below it.
+        let _ = update(mut s, .Logged { id: "a1", lines: ["hello"] })
+        assert s.help && s.log_lines.len() == 1
+        let _ = on_key(mut s, key(close))
+        assert !s.help && s.screen is .Logs
+    }
+}
+
+test "with the keys shown, other keys do nothing and q still quits" {
+    let s = two()
+    let _ = on_key(mut s, key('?'))
+    let codes: Vec<u32> = ['s', 'r', 'S', 'D', 'x', 'o', 'd', 'i', 'f', '/', terminal.KEY_ENTER, terminal.KEY_DELETE]
+    for code in codes {
+        assert on_key(mut s, key(code)) is .None
+    }
+    assert s.help && s.screen is .List && s.ask is .None && s.job is .None && !s.finding
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "? is text in a search, and nothing in a dialog" {
+    let s = two()
+    let _ = on_key(mut s, key('/'))
+    let _ = on_key(mut s, key('?'))
+    assert !s.help && s.list_find == "?"
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    let _ = on_key(mut s, key('s'))
+    let _ = on_key(mut s, key('?'))
+    assert !s.help && s.ask is .Some(_)
+}
+
+test "the keys scroll in a low window, and show while Docker is off" {
+    let s = two()
+    let _ = update(mut s, .Offline("Docker is not running"))
+    let _ = on_key(mut s, key('?'))
+    let app = tui.TestApp.new<Msg>(80, 14)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Choose a container") && !app.contains("Quit") && app.contains("arrows scroll")
+    let _ = on_key(mut s, key(terminal.KEY_END))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Quit") && !app.contains("Choose a container")
+}
+
+test "every screen names its keys and hints at them" {
+    let screens: Vec<Screen> = [.List, .Logs, .Disk, .Details]
+    for screen in screens {
+        let s = two()
+        s.screen = screen
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("? keys") && app.contains("q quit")
+        for l in help_lines(screen, 78) { assert !l.label.is_empty() }
+    }
+}
+
+test "the i details hint shows only where the others leave room" {
+    let s = mixed()
+    let narrow = tui.TestApp.new<Msg>(110, 20)
+    narrow.draw { mut v => draw(mut s, mut v) }
+    assert !narrow.contains("i details") && narrow.contains("q quit")
+    let wide = tui.TestApp.new<Msg>(120, 20)
+    wide.draw { mut v => draw(mut s, mut v) }
+    assert wide.contains("i details") && wide.contains("/ find") && wide.contains("r restart") && wide.contains("q quit")
 }

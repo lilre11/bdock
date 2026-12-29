@@ -23,6 +23,10 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/dist" -v "$HOME/.blood:/opt/blo
     /opt/blood/bin/blood test
     /opt/blood/bin/blood build bdock.main -o /dist/bdock-linux-x86_64
     /opt/blood/bin/blood build bdock.main --target linux-arm64 -o /dist/bdock-linux-arm64
+    # The version is written in two files, and both have to be right.
+    want="bdock $(sed -n "s/^ *version: \"\(.*\)\".*/\1/p" package.blood)"
+    [ "$(/dist/bdock-linux-x86_64 --version)" = "$want" ] \
+        || { echo "release: main.blood and package.blood name different versions" >&2; exit 1; }
     # No Docker in here, so a working program says that it is not running.
     qemu-aarch64 -L /usr/aarch64-linux-gnu /dist/bdock-linux-arm64 ls 2>&1 | grep -q "Docker is not running" \
         || { echo "release: the ARM64 program does not start" >&2; exit 1; }

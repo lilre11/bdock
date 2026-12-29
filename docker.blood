@@ -199,6 +199,9 @@ fn ports_text(c: std.json.Value) -> str {
                 let outside = number_at(p, "PublicPort")
                 // Docker lists IPv4 and IPv6 separately; show each mapping once.
                 let text = if outside > 0 { "$outside->$inside" } else { "$inside" }
+                // Like `docker ps`, but only for the unusual ones: "53->53/udp".
+                let kind = text_at(p, "Type")
+                if !kind.is_empty() && kind != "tcp" { text = "$text/$kind" }
                 if !out.contains(text) { out.push(text) }
             }
         }
@@ -369,6 +372,122 @@ pub fn logs(sock: str, id: str, tail: u64) -> Vec<str>
     let raw = if r.framed { unframe(r.body.view_of()) } else { r.body.clone() }
     let text = std.text.from_utf8_lossy(raw.view_of())
     text.lines()
+}
+
+// ---- Details
+
+/// What Docker knows about one container, beyond the list. It leaves out environment variables and
+/// commands on purpose: they often hold passwords, and a screen can be shared.
+pub struct Details {
+    pub state: str
+    pub exit_code: i64
+    /// Docker recorded that the container, or a process in it, was killed for using too much memory.
+    pub out_of_memory: bool
+    /// Docker's own message when the container could not start, or "".
+    pub error: str
+    /// The restart policy, in words.
+    pub policy: str
+    pub restarts: u64
+    pub image: str
+    /// `.None` when the container has no health check.
+    pub health: Option<Health>
+    pub mounts: Vec<str>
+    pub networks: Vec<str>
+}
+
+pub struct Health {
+    pub status: str
+    /// How many checks in a row have failed.
+    pub streak: u64
+    /// The latest check, or `.None` before the first one has ended.
+    pub last: Option<Check>
+}
+
+pub struct Check {
+    pub code: i64
+    pub output: str
+}
+
+fn flag_at(v: std.json.Value, key: str, missing: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? missing } else { missing }
+}
+
+/// Reads "ExitCode", which is -1 for a health check that took too long.
+fn code_at(v: std.json.Value) -> i64 {
+    if v.get_view("ExitCode") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+}
+
+fn policy_text(host: std.json.Value) -> str {
+    let .Some(p) = host.get_view("RestartPolicy") else { return "never" }
+    let most = number_at(p, "MaximumRetryCount")
+    match text_at(p, "Name") {
+        "" | "no" => "never",
+        "on-failure" => if most > 0 { "on failure, at most $most times" } else { "on failure" },
+        "unless-stopped" => "unless stopped",
+        other => other.clone(),
+    }
+}
+
+fn health_of(state: std.json.Value) -> Option<Health> {
+    let .Some(h) = state.get_view("Health") else { return .None }
+    let status = text_at(h, "Status")
+    if status.is_empty() || status == "none" { return .None }
+    let last: Option<Check> = .None
+    if h.get_view("Log") is .Some(log) {
+        // Docker keeps the last five checks, the latest at the end.
+        if log.len() > 0 {
+            if log.at_view(log.len() - 1) is .Some(c) {
+                last = .Some(Check { code: code_at(c), output: text_at(c, "Output") })
+            }
+        }
+    }
+    .Some(Health { status, streak: number_at(h, "FailingStreak"), last })
+}
+
+/// "data -> /var/lib/data (read-only)": a volume by its name, a folder by its path.
+fn mount_text(m: std.json.Value) -> str {
+    let from = text_at(m, "Name")
+    if from.is_empty() { from = text_at(m, "Source") }
+    if from.is_empty() { from = text_at(m, "Type") }
+    let end = if flag_at(m, "RW", true) { "" } else { " (read-only)" }
+    "$from -> ${text_at(m, "Destination")}$end"
+}
+
+pub fn parse_details(body: [u8]) -> Details fails { Failed } {
+    let v = parse_body(body)?
+    let d = Details {
+        state: "", exit_code: 0, out_of_memory: false, error: "", policy: "never",
+        restarts: number_at(v, "RestartCount"), image: "", health: .None, mounts: [], networks: [],
+    }
+    if v.get_view("State") is .Some(st) {
+        d.state = text_at(st, "Status")
+        d.exit_code = code_at(st)
+        d.out_of_memory = flag_at(st, "OOMKilled", false)
+        d.error = text_at(st, "Error")
+        d.health = health_of(st)
+    }
+    if v.get_view("Config") is .Some(c) { d.image = text_at(c, "Image") }
+    if v.get_view("HostConfig") is .Some(h) { d.policy = policy_text(h) }
+    if v.get_view("Mounts") is .Some(ms) {
+        for i in 0..ms.len() { if ms.at_view(i) is .Some(m) { d.mounts.push(mount_text(m)) } }
+    }
+    if v.get_view("NetworkSettings") is .Some(net) {
+        if net.get_view("Networks") is .Some(all) {
+            if all is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    // A stopped container has no address.
+                    let ip = text_at(values[i], "IPAddress")
+                    d.networks.push(if ip.is_empty() { keys[i].clone() } else { "${keys[i]} $ip" })
+                }
+            }
+        }
+    }
+    d
+}
+
+pub fn details(sock: str, id: str) -> Details needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let r = request(sock, "GET", "/containers/$id/json", PATIENCE_NS)?
+    parse_details(r.body.view_of())?
 }
 
 // ---- CPU and memory

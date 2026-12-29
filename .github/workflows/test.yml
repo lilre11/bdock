@@ -33,4 +33,7 @@ jobs:
       - run: blood pkg fetch
       - run: blood test
       - run: blood build bdock.main -o bdock
+      # The version is written in main.blood and package.blood.
+      - run: |
+          test "$(./bdock --version)" = "bdock $(sed -n 's/^ *version: "\(.*\)".*/\1/p' package.blood)"
       - run: for f in *.sh; do bash -n "$f"; done

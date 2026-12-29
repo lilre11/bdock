@@ -1,6 +1,9 @@
 /// bdock: a small terminal client for Docker Engine.
 namespace bdock
 
+/// The same as in package.blood, which a program cannot read. CI and release.sh compare the two.
+pub const VERSION: str = "0.5.0"
+
 const LOG_LINES: u64 = 500
 const REFRESH_NS: u64 = 1_500_000_000
 
@@ -8,6 +11,7 @@ const REFRESH_NS: u64 = 1_500_000_000
 pub enum Watch {
     List
     Logs { id: str }
+    Details { id: str }
     /// Nothing to refresh: `measurer` measures disk use once per request, because it is slow.
     Disk
 }
@@ -41,6 +45,7 @@ pub struct Shell {
 pub enum Msg {
     Listed { items: Vec<bdock.docker.Container> }
     Logged { id: str, lines: Vec<str> }
+    Detailed { id: str, details: bdock.docker.Details }
     Measured { disk: bdock.docker.Disk }
     Loaded { loads: Vec<Load> }
     Unmeasured { why: str }
@@ -77,7 +82,7 @@ pub fn loads(before: Vec<bdock.docker.Sample>, after: Vec<bdock.docker.Sample>) 
 }
 
 @derive(Copy, Eq)
-pub enum Screen { List, Logs, Disk }
+pub enum Screen { List, Logs, Disk, Details }
 
 /// Which containers the list shows, as `f` steps through them.
 @derive(Copy, Eq)
@@ -122,6 +127,15 @@ pub struct State {
     pub find: str = ""
     /// The log line the search is on.
     pub find_at: u64 = 0
+    pub detail_id: str = ""
+    pub detail_name: str = ""
+    /// The container on the details screen, or `.None` until Docker has answered.
+    pub details: Option<bdock.docker.Details> = .None
+    /// The first line shown on the details screen, when they do not all fit.
+    pub detail_top: u64 = 0
+    /// The keys of the current screen are shown on top of it. The screen itself stays as it was.
+    pub help: bool = false
+    pub help_top: u64 = 0
     pub disk: Option<bdock.docker.Disk> = .None
     /// The chosen row among the volumes no container uses, on the disk screen.
     pub vol_table: tui.kit.TableState = tui.kit.TableState.new()
@@ -405,6 +419,159 @@ fn unused_image_count(s: State) -> u64 {
     if s.disk is .Some(d) { d.unused_images.len() } else { 0 }
 }
 
+// ---- Pages of labeled lines: the details and the keys
+
+/// The columns the labels take.
+const LABEL_COLS: u64 = 12
+
+/// One screen line. A text that wraps has its label on the first line only.
+pub struct Line {
+    pub label: str
+    pub text: str
+    pub bad: bool
+}
+
+/// Adds `text` in as many lines as it needs on a screen `cols` wide. It may come from Docker, so it
+/// is cleaned here.
+fn add_line(mut out: Vec<Line>, label: str, text: str, bad: bool, cols: u64) {
+    let room = if cols > LABEL_COLS + 10 { cols - LABEL_COLS } else { 10 }
+    let first = true
+    for part in wrap_text(one_line(text), room) {
+        out.push(Line { label: if first { label.clone() } else { "" }, text: part.clone(), bad })
+        first = false
+    }
+}
+
+/// The state in words, and whether it needs attention. 137 and 143 are how a container ends when it
+/// is told to stop, so on their own they are no failure.
+fn state_text(d: bdock.docker.Details) -> (str, bool) {
+    let text = d.state.clone()
+    let bad = d.out_of_memory
+    if d.state != "running" && d.state != "paused" && (d.state != "created" || d.exit_code != 0) {
+        text = "$text, exit code ${d.exit_code}"
+        if d.exit_code != 0 && d.exit_code != 137 && d.exit_code != 143 { bad = true }
+    }
+    if d.out_of_memory { text = "$text, ran out of memory" }
+    (text, bad)
+}
+
+/// The details screen's lines, on a screen `cols` wide.
+pub fn detail_lines(d: bdock.docker.Details, cols: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let (state, bad) = state_text(d)
+    add_line(mut out, "State", state, bad, cols)
+    add_line(mut out, "Error", d.error, true, cols)
+    let again = if d.restarts == 0 { "" } else if d.restarts == 1 { ", restarted once" } else { ", restarted ${d.restarts} times" }
+    add_line(mut out, "Restarts", "${d.policy}$again", false, cols)
+    if d.health is .Some(h) {
+        let failed = if h.streak == 0 { "" } else if h.streak == 1 { ", 1 failed check" } else { ", ${h.streak} failed checks in a row" }
+        add_line(mut out, "Health", "${h.status}$failed", h.status == "unhealthy", cols)
+        if h.last is .Some(c) {
+            add_line(mut out, "Last check", if c.code == 0 { "passed" } else { "failed, exit code ${c.code}" }, c.code != 0, cols)
+            for l in c.output.lines() { add_line(mut out, "", l, false, cols) }
+        }
+    } else {
+        add_line(mut out, "Health", "no health check", false, cols)
+    }
+    add_line(mut out, "Image", d.image, false, cols)
+    for i in 0..d.mounts.len() { add_line(mut out, if i == 0 { "Mounts" } else { "" }, d.mounts[i], false, cols) }
+    for i in 0..d.networks.len() { add_line(mut out, if i == 0 { "Networks" } else { "" }, d.networks[i], false, cols) }
+    out
+}
+
+/// What each key does on `screen`.
+pub fn help_lines(screen: Screen, cols: u64) -> Vec<Line> {
+    let keys: Vec<(str, str)> = match screen {
+        .List => [
+            ("Up, Down", "Choose a container"),
+            ("Enter", "Follow its logs"),
+            ("i", "Show its details, such as why it stopped or is unhealthy"),
+            ("s", "Start it, or stop it after asking"),
+            ("r", "Restart it, after asking"),
+            ("Del", "Remove it once it is stopped, after asking"),
+            ("x", "Open a shell in it. Type exit to come back"),
+            ("o", "Open its published port in your Windows browser"),
+            ("S", "Stop its whole project after asking, or start a stopped one"),
+            ("R", "Restart its whole project, after asking"),
+            ("D", "Remove its whole project once it is stopped, after asking"),
+            ("/", "Find containers by name, image or project"),
+            ("f", "Show only running containers, then only stopped ones, then all"),
+            ("d", "Show disk use, and clean up"),
+            ("Esc", "Clear the message, then show all containers again"),
+        ],
+        .Logs => [
+            ("Up, Down", "Scroll. Page Up, Page Down and Home work too"),
+            ("Left, Right", "Show the rest of long lines"),
+            ("End", "Follow new lines again"),
+            ("/", "Find text in the last 500 lines"),
+            ("n, N", "Go to the next older or newer line with it"),
+            ("Esc", "End the search, then go back to the list"),
+        ],
+        .Disk => [
+            ("Up, Down", "Choose a volume or image"),
+            ("v", "Show the volumes no container uses"),
+            ("i", "Show the images no container uses"),
+            ("Del", "Remove the chosen one, after asking"),
+            ("p", "Clean up untagged images and build cache, after asking"),
+            ("Esc", "Go back to the list"),
+        ],
+        .Details => [
+            ("Up, Down", "Scroll, when it does not all fit"),
+            ("Esc", "Go back to the list"),
+        ],
+    }
+    let out: Vec<Line> = []
+    for (key, what) in keys { add_line(mut out, key, what, false, cols) }
+    add_line(mut out, "?", "Show or close these keys", false, cols)
+    add_line(mut out, "q", "Quit", false, cols)
+    out
+}
+
+/// The lines that fit on such a page: the list's rows and its header's row.
+fn page_rows(s: State) -> u64 { s.rows + 1 }
+
+fn draw_page(s: State, lines: Vec<Line>, top: u64, mut v: tui.View<Msg>) {
+    let ink = v.theme().text.foreground
+    let danger = v.theme().danger.foreground
+    let most = if lines.len() > page_rows(s) { lines.len() - page_rows(s) } else { 0 }
+    let from = std.num.min(top, most)
+    for i in from..std.num.min(from + page_rows(s), lines.len()) {
+        let l = lines[i]
+        v.row(.{ width: .Fill }) { mut v =>
+            v.text(l.label, .{ width: .Fixed(LABEL_COLS.to_u16()), dim: true })
+            v.text(l.text, .{ width: .Fill, foreground: if l.bad { danger } else { ink } })
+        }
+    }
+}
+
+/// Where a page of `total` lines starts after `ev`, or `.None` when `ev` does not scroll.
+fn scrolled(ev: terminal.Event, top: u64, total: u64, rows: u64) -> Option<u64> {
+    let most = if total > rows { total - rows } else { 0 }
+    let at = std.num.min(top, most)
+    if is_key(ev, terminal.KEY_UP) { return .Some(if at > 0 { at - 1 } else { 0 }) }
+    if is_key(ev, terminal.KEY_DOWN) { return .Some(std.num.min(at + 1, most)) }
+    if is_key(ev, terminal.KEY_PAGE_UP) { return .Some(if at > rows { at - rows } else { 0 }) }
+    if is_key(ev, terminal.KEY_PAGE_DOWN) { return .Some(std.num.min(at + rows, most)) }
+    if is_key(ev, terminal.KEY_HOME) { return .Some(0) }
+    if is_key(ev, terminal.KEY_END) { return .Some(most) }
+    .None
+}
+
+fn draw_details(s: State, mut v: tui.View<Msg>) {
+    let .Some(d) = s.details else {
+        v.text("Loading details...", .{ dim: true })
+        return
+    }
+    draw_page(s, detail_lines(d, s.cols), s.detail_top, mut v)
+}
+
+/// How many lines the details take now.
+fn detail_count(s: State) -> u64 {
+    if s.details is .Some(d) { detail_lines(d, s.cols).len() } else { 0 }
+}
+
+// ---- Key hints
+
 fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
 
 /// The columns `keys` take in tui.kit.key_hints: "key label", two apart.
@@ -415,47 +582,76 @@ fn hints_width(keys: Vec<tui.kit.KeyHint>) -> u64 {
     w
 }
 
-/// The list's hints. `with_d` names D among the project keys; `down` shows del remove instead of
-/// x shell, since a shell needs a running container and removing needs a stopped one.
-fn list_hints(s: State, web: bool, with_find: bool, with_d: bool, down: bool) -> Vec<tui.kit.KeyHint> {
-    let keys: Vec<tui.kit.KeyHint> = [hint("s", "start/stop"), hint("r", "restart")]
-    if has_projects(s.items) { keys.push(hint(if with_d { "S/R/D" } else { "S/R" }, "project")) }
+/// The hints that a narrow list leaves out. Their keys still work, and `?` names them.
+@derive(Copy)
+struct Extras {
+    restart: bool = false
+    web: bool = false
+    find: bool = false
+    info: bool = false
+}
+
+/// The list's hints. `down` shows del remove instead of x shell, since a shell needs a running
+/// container and removing needs a stopped one.
+fn list_hints(s: State, down: bool, more: Extras) -> Vec<tui.kit.KeyHint> {
+    let keys: Vec<tui.kit.KeyHint> = [hint("s", "start/stop")]
+    if more.restart { keys.push(hint("r", "restart")) }
+    if has_projects(s.items) { keys.push(hint("S/R/D", "project")) }
     keys.push(if down { hint("del", "remove") } else { hint("x", "shell") })
-    if web { keys.push(hint("o", "web")) }
-    if with_find { keys.push(hint("/", "find")) }
+    if more.web { keys.push(hint("o", "web")) }
+    if more.find { keys.push(hint("/", "find")) }
+    if more.info { keys.push(hint("i", "details")) }
     keys.push(hint("enter", "logs"))
     keys.push(hint("d", "disk"))
+    keys.push(hint("?", "keys"))
     keys.push(hint("q", "quit"))
     keys
 }
 
+/// Whether the list has room for these hints. The row has a column of padding on each side, and
+/// q quit must not be cut off.
+fn hints_fit(s: State, down: bool, more: Extras) -> bool {
+    hints_width(list_hints(s, down, more)) + 2 <= s.cols
+}
+
 fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
+    if s.help {
+        let keys: Vec<tui.kit.KeyHint> = []
+        if help_lines(s.screen, s.cols).len() > page_rows(s) { keys.push(hint("arrows", "scroll")) }
+        keys.push(hint("esc", "back"))
+        keys.push(hint("q", "quit"))
+        return keys
+    }
     match s.screen {
         .List => {
             if s.finding { return [hint("enter", "keep"), hint("esc", "show all")] }
             let ok = !s.lost && s.table.selected < s.view.len()
             let down = ok && !s.view[s.table.selected].can_stop()
             let web = ok && s.view[s.table.selected].running() && !web_ports(s.view[s.table.selected].ports).is_empty()
-            // The row has a column of padding on each side, and q quit must not be cut off. S/R/D
-            // shows only if it fits next to del remove, the longest hint in its place, so that it does
-            // not come and go with the selection; in 80 columns it does not. Next to the project keys,
-            // o web does not fit in 80 columns either. The keys still work.
-            let with_d = hints_width(list_hints(s, false, false, true, true)) + 2 <= s.cols
-            // / find comes last: it shows only where it leaves room for all the others.
-            let with_find = hints_width(list_hints(s, true, true, with_d, true)) + 2 <= s.cols
-            let keys = list_hints(s, web, with_find, with_d, down)
-            if web && hints_width(keys) + 2 > s.cols { list_hints(s, false, with_find, with_d, down) } else { keys }
+            // Each extra shows only where it fits next to the ones before it. All but o web are
+            // measured with del remove, the longest hint in its place, so that they do not come and go
+            // with the selection.
+            let more = Extras {}
+            more.restart = hints_fit(s, true, Extras { restart: true })
+            more.find = more.restart && hints_fit(s, true, Extras { restart: true, web: true, find: true })
+            more.info = more.find && hints_fit(s, true, Extras { restart: true, web: true, find: true, info: true })
+            let with_web = Extras { restart: more.restart, web: true, find: more.find, info: more.info }
+            more.web = web && hints_fit(s, down, with_web)
+            list_hints(s, down, more)
         }
         .Logs => if s.finding {
             [hint("enter", "find"), hint("esc", "cancel")]
         } else if !s.find.is_empty() {
             [
                 hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("end", "follow"),
-                hint("esc", "end search"), hint("q", "quit"),
+                hint("esc", "end search"), hint("?", "keys"), hint("q", "quit"),
             ]
         } else {
-            [hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("esc", "back"), hint("q", "quit")]
+            [
+                hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("esc", "back"),
+                hint("?", "keys"), hint("q", "quit"),
+            ]
         },
         .Disk => {
             let keys: Vec<tui.kit.KeyHint> = []
@@ -468,6 +664,15 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
             }
             keys.push(hint("p", "clean up"))
             keys.push(hint("esc", "back"))
+            keys.push(hint("?", "keys"))
+            keys.push(hint("q", "quit"))
+            keys
+        },
+        .Details => {
+            let keys: Vec<tui.kit.KeyHint> = []
+            if detail_count(s) > page_rows(s) { keys.push(hint("arrows", "scroll")) }
+            keys.push(hint("esc", "back"))
+            keys.push(hint("?", "keys"))
             keys.push(hint("q", "quit"))
             keys
         },
@@ -475,6 +680,7 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
 }
 
 fn title(s: State) -> str {
+    if s.help { return "Keys  (bdock $VERSION)" }
     match s.screen {
         .List => {
             let up: u64 = 0
@@ -489,6 +695,7 @@ fn title(s: State) -> str {
         }
         .Logs => if s.log_up == 0 { "Logs  ${s.log_name}  (following)" } else { "Logs  ${s.log_name}  (paused)" },
         .Disk => "Disk use",
+        .Details => "Details  ${s.detail_name}",
     }
 }
 
@@ -609,13 +816,16 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         v.text(title(s), .{ bold: true })
         v.text("")
         v.col(.{ width: .Fill, height: .Fill, clip: true }) { mut v =>
-            if !s.offline.is_empty() {
+            if s.help {
+                draw_page(s, help_lines(s.screen, s.cols), s.help_top, mut v)
+            } else if !s.offline.is_empty() {
                 v.text(s.offline, .{ foreground: danger, wrap: true, width: .Fill })
             } else {
                 match s.screen {
                     .List => draw_list(s, mut v),
                     .Logs => draw_logs(s, mut v),
                     .Disk => draw_disk(s, mut v),
+                    .Details => draw_details(s, mut v),
                 }
             }
         }
@@ -716,6 +926,10 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             }
             if s.screen != .Disk { s.offline = "" }
         }
+        .Detailed { id, details } => {
+            if id == s.detail_id { s.details = .Some(details) }
+            if s.screen != .Disk { s.offline = "" }
+        }
         // Only stored: a reading never moves the selection or changes the offline message.
         .Loaded(loads) => s.loads = loads,
         .Measured(disk) => {
@@ -750,8 +964,12 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             s.unfinished = ""
             say(mut s, text, false)
             // Show the effect at once instead of on the next timer.
-            s.watch = .Some(if s.screen is .Disk { .Disk } else { .List })
-            if s.screen is .Logs { s.watch = .Some(.Logs(s.log_id.clone())) }
+            s.watch = .Some(match s.screen {
+                .List => .List,
+                .Logs => .Logs(s.log_id.clone()),
+                .Disk => .Disk,
+                .Details => .Details(s.detail_id.clone()),
+            })
         }
         .Problem(text) => {
             s.busy = false
@@ -985,12 +1203,14 @@ fn remove_image_selected(mut s: State) {
     request_job(mut s, move job)
 }
 
-/// The published ports of a `Container.ports` text such as "8080->80, 443": only those before `->`,
-/// which the host can reach, from lowest to highest and each once.
+/// The published ports of a `Container.ports` text such as "8080->80, 443" that a browser can open:
+/// only those before `->`, which the host can reach, from lowest to highest and each once. A port
+/// with a protocol after a slash, such as "53->53/udp", is not TCP, which web pages need.
 pub fn web_ports(ports: str) -> Vec<u64> {
     let out: Vec<u64> = []
     for part in ports.split(",") {
         let item = part.trim()
+        if item.contains("/") { continue }
         let arrow = (try std.text.find_from(item, "->", 0)).ok()
         let .Some(at) = arrow else { continue }
         let n = std.num.parse_u64(item[0..at]) catch { _ => continue }
@@ -1108,6 +1328,22 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         return .Quit
     }
+    // Compared as typed text, because most keyboards need Shift for a question mark.
+    if typed(ev) is .Some(c) && c == '?' {
+        s.help = !s.help
+        s.help_top = 0
+        return .Redraw
+    }
+    if s.help {
+        if is_key(ev, terminal.KEY_ESCAPE) {
+            s.help = false
+        } else if scrolled(ev, s.help_top, help_lines(s.screen, s.cols).len(), page_rows(s)) is .Some(top) {
+            s.help_top = top
+        } else {
+            return .None
+        }
+        return .Redraw
+    }
     if s.screen is .List {
         // Compared as typed text, because some keyboards need Shift for a slash.
         if typed(ev) is .Some(c) && c == '/' {
@@ -1117,7 +1353,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if s.lost {
             if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'R') || is_key(ev, 'D') || is_key(ev, 'x')
-                || is_key(ev, 'o') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
+                || is_key(ev, 'o') || is_key(ev, 'i') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
                 say(mut s, if filtered(s) {
                     "That container is gone from this list. Press Up or Down to choose another"
                 } else {
@@ -1166,6 +1402,16 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if is_key(ev, 'o') {
             open_selected(mut s)
+            return .Redraw
+        }
+        if is_key(ev, 'i') && s.table.selected < s.view.len() {
+            let c = s.view[s.table.selected]
+            let id = c.id.clone()
+            s.detail_name = one_line(c.name)
+            s.detail_id = id.clone()
+            s.details = .None
+            s.detail_top = 0
+            go(mut s, .Details, .Details(id))
             return .Redraw
         }
         if is_key(ev, 'd') {
@@ -1240,6 +1486,11 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         return .None
     }
+    if s.screen is .Details {
+        let .Some(top) = scrolled(ev, s.detail_top, detail_count(s), page_rows(s)) else { return .None }
+        s.detail_top = top
+        return .Redraw
+    }
     // Compared as typed text, because some keyboards need Shift for a slash.
     if typed(ev) is .Some(c) && c == '/' {
         s.finding = true
@@ -1287,6 +1538,7 @@ fn look(sock: str, w: Watch) -> Option<Msg> needs { std.sys.Unix, std.sys.Net, s
         match w {
             .List => .Some(.Listed(bdock.docker.containers(sock)?)),
             .Logs(id) => .Some(.Logged { id: id.clone(), lines: bdock.docker.logs(sock, id, LOG_LINES)? }),
+            .Details(id) => .Some(.Detailed { id: id.clone(), details: bdock.docker.details(sock, id)? }),
             .Disk => .None,
         }
     } catch { bdock.docker.Failed { message } => .Some(.Offline(message)) }
@@ -1603,7 +1855,11 @@ pub fn main() -> u8 {
         let sock = socket_from(std.sys.Env.var("BDOCK_SOCKET") ?? "")
         if args.is_empty() { return run_app(sock) }
         if args.len() == 1 && args[0] == "ls" { return print_list(sock) }
-        std.sys.Stdio.eprintln("usage: bdock        open the app\n       bdock ls     print the containers")
+        if args.len() == 1 && args[0] == "--version" {
+            let _ = try std.sys.Stdio.write_out("bdock $VERSION\n")
+            return 0
+        }
+        std.sys.Stdio.eprintln("usage: bdock              open the app\n       bdock ls           print the containers\n       bdock --version    print the version")
         2
     }
 }
