@@ -18,7 +18,11 @@ check_system() {
     . /etc/os-release
     [ "$ID" = ubuntu ] || stop "this script is for Ubuntu; you have $PRETTY_NAME"
     dpkg --compare-versions "$VERSION_ID" ge 24.04 || stop "bdock needs Ubuntu 24.04 or newer; you have $VERSION_ID"
-    [ "$(uname -m)" = x86_64 ] || stop "the bdock download is for x86-64 only"
+    case "$(uname -m)" in
+        x86_64) DOWNLOAD=bdock-linux-x86_64 ;;
+        aarch64) DOWNLOAD=bdock-linux-arm64 ;;
+        *) stop "there is no bdock download for $(uname -m), only for x86-64 and ARM64" ;;
+    esac
     [ -d /run/systemd/system ] || stop "systemd is off. Add these lines to /etc/wsl.conf, run 'wsl --shutdown' in PowerShell, and try again:
 [boot]
 systemd=true"
@@ -47,10 +51,11 @@ install_bdock() {
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064  # $tmp must expand now.
     trap "rm -rf '$tmp'" EXIT
-    curl -fsSL -o "$tmp/bdock-linux-x86_64" "$RELEASE_URL/bdock-linux-x86_64"
+    curl -fsSL -o "$tmp/$DOWNLOAD" "$RELEASE_URL/$DOWNLOAD"
     curl -fsSL -o "$tmp/SHA256SUMS.txt" "$RELEASE_URL/SHA256SUMS.txt"
-    (cd "$tmp" && sha256sum --quiet -c SHA256SUMS.txt) || stop "the bdock download is damaged; nothing was installed"
-    install -D -m 755 "$tmp/bdock-linux-x86_64" "$HOME/.local/bin/bdock"
+    # The list also names the download for the other CPU. This still fails if ours is not in it.
+    (cd "$tmp" && sha256sum --quiet --ignore-missing -c SHA256SUMS.txt) || stop "the bdock download is damaged; nothing was installed"
+    install -D -m 755 "$tmp/$DOWNLOAD" "$HOME/.local/bin/bdock"
     echo "Installed ~/.local/bin/bdock"
 }
 

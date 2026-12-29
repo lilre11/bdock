@@ -16,8 +16,8 @@ This is a young hobby project on a pre-alpha language. If you want something mat
 
 ## Install
 
-You need Windows with WSL2, and Ubuntu 24.04 or newer on x86-64. If you don't have Ubuntu yet, run
-`wsl --install -d Ubuntu-24.04` in PowerShell.
+You need Windows with WSL2, and Ubuntu 24.04 or newer, on x86-64 or ARM64. If you don't have Ubuntu
+yet, run `wsl --install -d Ubuntu-24.04` in PowerShell.
 
 Then, inside Ubuntu:
 
@@ -30,8 +30,8 @@ bash setup.sh
 The script asks before it installs packages, adds you to the `docker` group, or creates
 `.wslconfig`. It never edits a `.wslconfig` you already have.
 
-Already have Docker on Linux? Skip the script, download `bdock-linux-x86_64` from the
-[latest release](https://github.com/lilre11/bdock/releases/latest) and make it executable.
+Already have Docker on Linux? Skip the script, download `bdock-linux-x86_64` or `bdock-linux-arm64`
+from the [latest release](https://github.com/lilre11/bdock/releases/latest) and make it executable.
 
 ## Use
 
@@ -100,12 +100,12 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 - **Keep projects inside Ubuntu**, such as in `~/projects`. Files under `/mnt/c` are much slower.
 - **Keep-running uses memory** until you run `wsl --shutdown`, which also stops your containers. Delete
   the two timeout lines from `%USERPROFILE%\.wslconfig` to undo it.
-- **Not there yet:** ARM.
+- **ARM64 is new.** The tests run on ARM64 Linux, but nobody has tried `setup.sh` on Windows on ARM yet.
 
 ## Build it yourself
 
 Install Blood 0.0.25 and `sudo apt install clang lld`, then run `bash build.sh`. It runs the tests, builds
-`bdock` and installs it into `~/.local/bin`. `bash release.sh` builds the portable download in Docker.
+`bdock` and installs it into `~/.local/bin`. `bash release.sh` builds the portable downloads in Docker.
 
 | File | What's in it |
 | --- | --- |
