@@ -1305,3 +1305,106 @@ test "a long image list scrolls and keeps the chosen image on screen" {
     let _ = on_key(mut s, key(terminal.KEY_DELETE))
     assert s.ask is .Some(.Image { id, .. }) && id == "sha256:39"
 }
+
+/// A Supabase-like group that Compose cannot see: db and kong in `up`, studio stopped.
+fn cloud(up: str) -> State {
+    let names: Vec<str> = ["supabase_db_cloud", "supabase_kong_cloud", "supabase_studio_cloud"]
+    let ids: Vec<str> = ["p1", "p2", "p3"]
+    let items: Vec<bdock.docker.Container> = []
+    for i in 0..3 {
+        let c = in_project(ids[i], names[i], "cloud")
+        c.compose = false
+        c.state = if i < 2 { up.clone() } else { "exited" }
+        items.push(c)
+    }
+    items.push(box_of("c3", "solo", "running"))
+    let s = State {}
+    let _ = update(mut s, .Listed(items))
+    s
+}
+
+test "S on a group Compose cannot see stops its running containers one by one after a yes" {
+    let s = cloud("running")
+    let _ = on_key(mut s, key('S'))
+    assert s.job is .None
+    let want: Vec<str> = ["p1", "p2"]
+    assert s.ask is .Some(.Group { verb, name, ids }) && verb == "stop" && name == "cloud" && ids == want
+    let app = tui.TestApp.new<Msg>(100, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Stop all of cloud?") && app.contains("group") && !app.contains("Compose")
+    let _ = on_key(mut s, key('y'))
+    assert s.ask is .None
+    assert s.job is .Some(.Group { verb, name, ids }) && verb == "stop" && name == "cloud" && ids == want
+    assert s.busy
+    assert s.note == "Stopping all of cloud..."
+    assert !s.unfinished.is_empty()
+    assert on_key(mut s, key('q')) is .Redraw
+    assert s.note.contains("Still working on all of cloud. Press q again")
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "on a stopped group Compose cannot see, S starts all at once, and D and R ask for all" {
+    let all: Vec<str> = ["p1", "p2", "p3"]
+    let s = cloud("exited")
+    let _ = on_key(mut s, key('S'))
+    assert s.ask is .None
+    assert s.job is .Some(.Group { verb, ids, .. }) && verb == "start" && ids == all
+    assert s.note == "Starting all of cloud..."
+    let d = cloud("exited")
+    let _ = on_key(mut d, key('D'))
+    assert d.job is .None
+    assert d.ask is .Some(.Group { verb, name, ids }) && verb == "down" && name == "cloud" && ids == all
+    let app = tui.TestApp.new<Msg>(100, 24)
+    app.draw { mut v => draw(mut d, mut v) }
+    assert app.contains("Remove all of cloud?") && !app.contains("Compose")
+    if d.ask is .Some(job) {
+        let asked = question(job)
+        assert asked.1.contains("networks, volumes and images are kept")
+    }
+    let _ = on_key(mut d, key('y'))
+    assert d.note == "Removing all of cloud..."
+    let r = cloud("exited")
+    let _ = on_key(mut r, key('R'))
+    assert r.ask is .Some(.Group { verb, ids, .. }) && verb == "restart" && ids == all
+    let rapp = tui.TestApp.new<Msg>(100, 24)
+    rapp.draw { mut v => draw(mut r, mut v) }
+    assert rapp.contains("Restart all of cloud?") && rapp.contains("group") && !rapp.contains("Compose")
+}
+
+test "D refuses a group Compose cannot see while any of it runs" {
+    let s = cloud("running")
+    let _ = on_key(mut s, key('D'))
+    assert s.ask is .None && s.job is .None
+    assert s.note == "cloud is still running. Press S to stop it first" && s.note_bad
+}
+
+test "one container Compose can see makes the whole group a Compose project" {
+    let s = cloud("running")
+    s.items[1].compose = true
+    let _ = on_key(mut s, key('S'))
+    assert s.ask is .Some(.Project { verb, name }) && verb == "stop" && name == "cloud"
+    let d = cloud("exited")
+    d.items[2].compose = true
+    let _ = on_key(mut d, key('D'))
+    assert d.ask is .Some(.Project { verb, name }) && verb == "down" && name == "cloud"
+}
+
+test "a group action waits for the last action, and ends with the usual notes" {
+    let s = cloud("exited")
+    let _ = on_key(mut s, key('s'))
+    assert s.busy
+    let _ = on_key(mut s, key('S'))
+    assert s.ask is .None && s.note == "Still working on the last action"
+    let _ = update(mut s, .Done("p1: start finished"))
+    let _ = on_key(mut s, key('S'))
+    let _ = update(mut s, .Done("All of cloud: start finished"))
+    assert !s.busy && !s.note_bad && s.unfinished.is_empty()
+    assert s.note == "All of cloud: start finished"
+    assert on_key(mut s, key('q')) is .Quit
+    let bad = cloud("running")
+    let _ = on_key(mut bad, key('S'))
+    let _ = on_key(mut bad, key('y'))
+    let _ = update(mut bad, .Problem("cannot stop container: p2: fake failure"))
+    assert !bad.busy && bad.note_bad
+    assert bad.note.contains("fake failure")
+}

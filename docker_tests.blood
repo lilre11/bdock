@@ -275,3 +275,32 @@ test "unused images are largest first, then by name, and a null list means none"
     let f = parse_disk(b("{}").view_of())?
     assert f.unused_images.is_empty()
 }
+
+test "Compose can see a container only by its config-hash label" {
+    let json = """
+        [{"Id":"a","Names":["/shop-web-1"],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.config-hash":"9f1c","com.docker.compose.service":"web"}},{"Id":"b","Names":["/supabase_db_cloud"],"Labels":{"com.docker.compose.project":"cloud","com.supabase.cli.project":"cloud","com.supabase.cli.workdir":"/home/u/cloud"}},{"Id":"c","Names":["/solo"],"Labels":{}},{"Id":"d","Names":["/nolabels"]}]
+        """
+    let cs = parse_containers(b(json).view_of())?
+    assert cs.len() == 4
+    assert cs[0].compose && cs[0].project == "shop"
+    assert !cs[1].compose && cs[1].project == "cloud"
+    assert !cs[2].compose && cs[2].project == ""
+    assert !cs[3].compose && cs[3].project == ""
+}
+
+test "a group Compose cannot see is sorted like a project" {
+    let cloud = named("supabase_studio_cloud", "cloud")
+    cloud.compose = false
+    let db = named("supabase_db_cloud", "cloud")
+    db.compose = false
+    let mixed: Vec<Container> = [named("solo", ""), named("shop-web-1", "shop"), cloud, db]
+    let order: Vec<str> = []
+    for c in grouped(mixed) { order.push(c.name.clone()) }
+    let want: Vec<str> = ["supabase_db_cloud", "supabase_studio_cloud", "shop-web-1", "solo"]
+    assert order == want
+}
+
+test "acting on each container reports the first failure and how many more" {
+    assert failures_text("cannot stop container: p1: boom", 1) == "cannot stop container: p1: boom"
+    assert failures_text("cannot stop container: p1: boom", 3) == "cannot stop container: p1: boom (and 2 more)"
+}

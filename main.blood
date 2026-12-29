@@ -18,6 +18,9 @@ pub enum Job {
     Remove { id: str, name: str }
     /// Like `Act`, for every container of a Compose project.
     Project { verb: str, name: str }
+    /// `Project` for a group that Compose cannot see, such as the Supabase CLI's: its containers
+    /// carry only the project label. It carries their ids, so a changing list cannot redirect it.
+    Group { verb: str, name: str, ids: Vec<str> }
     Prune
     /// Opens `url` in the Windows browser. `opened` is the note once it is open.
     Open { url: str, opened: str }
@@ -490,6 +493,16 @@ fn question(job: Job) -> (str, str, str) {
                 ("Stop all of $who?", "Every container in this Compose project goes offline until you start it again, and work they have not saved yet may be lost.", "Stop")
             }
         }
+        .Group { verb, name, .. } => {
+            let who = one_line(name)
+            if verb == "restart" {
+                ("Restart all of $who?", "Every container in this group goes offline for a moment, and finished ones run again. Work they have not saved yet may be lost.", "Restart")
+            } else if verb == "down" {
+                ("Remove all of $who?", "Deletes every container in this group and any files kept only inside them. Its networks, volumes and images are kept. This cannot be undone.", "Remove")
+            } else {
+                ("Stop all of $who?", "Every container in this group goes offline until you start it again, and work they have not saved yet may be lost.", "Stop")
+            }
+        }
         // Never asked: opening a page is harmless.
         .Open { url, .. } => ("Open $url?", "", "Open"),
         .Volume { name } => (
@@ -810,6 +823,7 @@ fn begin(mut s: State, move job: Job) {
         .Act { verb, name, .. } => doing_text(verb, name),
         .Remove { name, .. } => "Removing $name...",
         .Project { verb, name } => doing_text(verb, "all of $name"),
+        .Group { verb, name, .. } => doing_text(verb, "all of $name"),
         .Prune => "Cleaning up...",
         .Open { url, .. } => "Opening $url...",
         .Volume { name } => "Removing volume $name...",
@@ -818,7 +832,7 @@ fn begin(mut s: State, move job: Job) {
     s.busy = true
     s.unfinished = match job {
         .Act { .. } | .Remove { .. } | .Open { .. } | .Volume { .. } | .Image { .. } => "",
-        .Project { name, .. } => "working on all of $name",
+        .Project { name, .. } | .Group { name, .. } => "working on all of $name",
         .Prune => "cleaning up",
     }
     say(mut s, doing, false)
@@ -837,7 +851,7 @@ fn request_job(mut s: State, move job: Job) {
     }
     let harmless = match job {
         .Act { verb, .. } => verb == "start",
-        .Project { verb, .. } => verb == "start",
+        .Project { verb, .. } | .Group { verb, .. } => verb == "start",
         .Remove { .. } | .Prune | .Volume { .. } | .Image { .. } => false,
         .Open { .. } => true,
     }
@@ -953,8 +967,22 @@ fn act_on_project(mut s: State, restart: bool) {
     let up = false
     for other in s.items { if other.project == c.project && other.can_stop() { up = true } }
     let verb = if restart { "restart" } else if up { "stop" } else { "start" }
-    let job: Job = .Project { verb: verb.clone(), name: c.project.clone() }
+    let job = project_job(s.items, verb, c.project)
     request_job(mut s, move job)
+}
+
+/// The job that does `verb` to all of `project`: through Compose when Compose can see at least one of
+/// its containers, or else container by container, in list order. A stop takes only the ones that
+/// can stop; start, restart and down take them all.
+fn project_job(items: Vec<bdock.docker.Container>, verb: str, project: str) -> Job {
+    let seen = false
+    for c in items { if c.project == project && c.compose { seen = true } }
+    if seen { return .Project { verb: verb.clone(), name: project.clone() } }
+    let ids: Vec<str> = []
+    for c in items {
+        if c.project == project && (verb != "stop" || c.can_stop()) { ids.push(c.id.clone()) }
+    }
+    .Group { verb: verb.clone(), name: project.clone(), ids }
 }
 
 /// Asks to remove the selected container's whole Compose project, which has to be stopped first:
@@ -972,7 +1000,7 @@ fn remove_project(mut s: State) {
             return
         }
     }
-    let job: Job = .Project { verb: "down", name: c.project.clone() }
+    let job = project_job(s.items, "down", c.project)
     request_job(mut s, move job)
 }
 
@@ -1197,6 +1225,10 @@ fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.C
             }
             .Project { verb, name } => {
                 bdock.docker.act_on_project(sock, verb, name)?
+                if verb == "down" { .Done("Removed all of $name") } else { .Done("All of $name: $verb finished") }
+            }
+            .Group { verb, name, ids } => {
+                bdock.docker.act_on_each(sock, verb, ids)?
                 if verb == "down" { .Done("Removed all of $name") } else { .Done("All of $name: $verb finished") }
             }
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),

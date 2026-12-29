@@ -72,6 +72,11 @@ compose file and follow its start order. As with `docker compose`, starting or r
 also runs its finished one-off containers again. `o` asks Windows to open the page, so it
 needs WSL; elsewhere the note shows the address to open yourself.
 
+Some tools, such as the Supabase CLI, label their containers as a Compose project without
+using Compose, so `docker compose` can't find them. bdock still groups them, and there `S`, `R`
+and `D` act on each container directly, A to Z by name, without the `docker` command. `D` keeps
+their network.
+
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
 ## Good to know

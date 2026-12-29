@@ -25,6 +25,9 @@ pub struct Container {
     pub ports: str
     /// The Compose project it belongs to, or "" when it was not started by Compose.
     pub project: str
+    /// Whether Compose itself can find it, that is whether it has the `com.docker.compose.config-hash`
+    /// label. Other tools, such as the Supabase CLI, put on only the project label.
+    pub compose: bool = true
 }
 
 @derive(Copy)
@@ -183,6 +186,10 @@ fn parse_body(body: [u8]) -> std.json.Value fails { Failed } {
 /// Compose puts this label on every container it starts, and finds its projects by it.
 const PROJECT_LABEL: str = "com.docker.compose.project"
 
+/// Compose looks for a project's containers by this label as well as `PROJECT_LABEL`, so it never
+/// sees a container without it.
+const CONFIG_HASH_LABEL: str = "com.docker.compose.config-hash"
+
 fn ports_text(c: std.json.Value) -> str {
     let out: Vec<str> = []
     if c.get_view("Ports") is .Some(ports) {
@@ -217,6 +224,7 @@ pub fn parse_containers(body: [u8]) -> Vec<Container> fails { Failed } {
                 status: text_at(c, "Status"),
                 ports: ports_text(c),
                 project: label_at(c, PROJECT_LABEL),
+                compose: !label_at(c, CONFIG_HASH_LABEL).is_empty(),
             })
         }
     }
@@ -274,6 +282,30 @@ pub fn act(sock: str, verb: str, id: str) needs { std.sys.Unix, std.sys.Net, std
 /// it started since the list was read. Without `v`, its volumes stay.
 pub fn remove(sock: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
     let _ = request(sock, "DELETE", "/containers/$id", 0)?
+}
+
+/// The first of `count` failures, and how many more there were.
+pub fn failures_text(first: str, count: u64) -> str {
+    if count > 1 { "$first (and ${count - 1} more)" } else { first.clone() }
+}
+
+/// Does `verb` (`start`, `stop`, `restart` or `down`) to each container in `ids`, in order, for a group
+/// that Compose cannot see. `down` removes each one. It tries them all, so one failure does not leave
+/// the rest running, and then fails with the first failure's message.
+pub fn act_on_each(sock: str, verb: str, ids: Vec<str>) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let first: str = ""
+    let failures: u64 = 0
+    for id in ids {
+        try {
+            if verb == "down" { remove(sock, id)? } else { act(sock, verb, id)? }
+        } catch {
+            Failed { message } => {
+                if failures == 0 { first = message.clone() }
+                failures += 1
+            }
+        }
+    }
+    if failures > 0 { fail Failed { message: failures_text(first, failures) } }
 }
 
 // ---- Compose projects
