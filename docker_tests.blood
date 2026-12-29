@@ -194,3 +194,28 @@ test "writes CPU use like docker stats" {
     assert cpu_text(100) == "10%"
     assert cpu_text(2504) == "250%"
 }
+
+test "lists only the volumes no container uses, largest first and then by name" {
+    let json = """
+        {"Volumes":[{"Name":"used","UsageData":{"Size":900,"RefCount":1}},{"Name":"unknown","UsageData":{"Size":800,"RefCount":-1}},{"Name":"nocount","UsageData":{"Size":700}},{"Name":"small","UsageData":{"Size":5,"RefCount":0}},{"Name":"b_big","UsageData":{"Size":250,"RefCount":0}},{"Name":"a_big","UsageData":{"Size":250,"RefCount":0}},{"Name":"anon","UsageData":{"Size":-1,"RefCount":0}},{"Name":"nodata"}]}
+        """
+    let d = parse_disk(b(json).view_of())?
+    assert d.unused.len() == 4
+    assert d.unused[0].name == "a_big" && d.unused[0].bytes == 250
+    assert d.unused[1].name == "b_big"
+    assert d.unused[2].name == "small" && d.unused[2].bytes == 5
+    assert d.unused[3].name == "anon" && d.unused[3].bytes == 0
+    // The total still counts every volume.
+    assert d.volumes.count == 8
+    assert d.volumes.bytes == 2905
+}
+
+test "no volumes, or a null list, means none unused" {
+    let json = """
+        {"Volumes":null}
+        """
+    let d = parse_disk(b(json).view_of())?
+    assert d.unused.is_empty() && d.volumes.count == 0
+    let e = parse_disk(b("{}").view_of())?
+    assert e.unused.is_empty()
+}

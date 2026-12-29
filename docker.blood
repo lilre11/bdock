@@ -33,11 +33,19 @@ pub struct Usage {
     pub bytes: u64
 }
 
+/// A volume and the bytes its files take.
+pub struct Volume {
+    pub name: str
+    pub bytes: u64
+}
+
 pub struct Disk {
     pub images: Usage
     pub containers: Usage
     pub volumes: Usage
     pub cache: Usage
+    /// The volumes no container uses, running or stopped: largest first, then by name.
+    pub unused: Vec<Volume> = []
 }
 
 /// What went wrong, in words the user can act on.
@@ -414,6 +422,39 @@ fn usage_of(v: std.json.Value, key: str, size: std.json.Value -> u64) -> Usage {
     u
 }
 
+/// Whether volume `a` is listed before `b`: larger first, then A to Z.
+fn bigger(a: Volume, b: Volume) -> bool {
+    if a.bytes != b.bytes { return a.bytes > b.bytes }
+    before(a.name, b.name)
+}
+
+/// The volumes that Docker counts no container for in `UsageData.RefCount`. A stopped container's
+/// volume counts as used, since it needs its data when it starts again. A volume without a count, or
+/// with -1 (Docker does not know), is left out, so it is never offered for removal.
+fn unused_volumes(v: std.json.Value) -> Vec<Volume> {
+    let out: Vec<Volume> = []
+    if v.get_view("Volumes") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(x) && x.get_view("UsageData") is .Some(d) {
+                // Not number_at: a missing count must not read as 0.
+                if d.get_view("RefCount") is .Some(refs) && refs.as_u64() is .Some(n) && n == 0 {
+                    let vol = Volume { name: text_at(x, "Name"), bytes: number_at(d, "Size") }
+                    // Insertion sort, like `grouped`: there are seldom many.
+                    let at = out.len()
+                    for k in 0..out.len() {
+                        if bigger(vol, out[k]) {
+                            at = k
+                            break
+                        }
+                    }
+                    let _ = try out.insert(at, move vol)
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_disk(body: [u8]) -> Disk fails { Failed } {
     let v = parse_body(body)?
     let images = usage_of(v, "Images", { _ => 0 })
@@ -426,12 +467,19 @@ pub fn parse_disk(body: [u8]) -> Disk fails { Failed } {
             if x.get_view("UsageData") is .Some(d) { number_at(d, "Size") } else { 0 }
         }),
         cache: usage_of(v, "BuildCache", { x => number_at(x, "Size") }),
+        unused: unused_volumes(v),
     }
 }
 
 pub fn disk(sock: str) -> Disk needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
     let r = request(sock, "GET", "/system/df", 0)?
     parse_disk(r.body.view_of())?
+}
+
+/// Deletes volume `name` and every file in it. Without `force`, Docker refuses one that a container
+/// uses, which is what we want if one started using it since disk use was measured.
+pub fn remove_volume(sock: str, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let _ = request(sock, "DELETE", "/volumes/$name", 0)?
 }
 
 /// What clean-up removes: untagged images that no container uses, and build cache.

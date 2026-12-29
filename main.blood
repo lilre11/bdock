@@ -21,6 +21,8 @@ pub enum Job {
     Prune
     /// Opens `url` in the Windows browser. `opened` is the note once it is open.
     Open { url: str, opened: str }
+    /// Deletes a volume that no container used when disk use was measured.
+    Volume { name: str }
 }
 
 /// A container to open a shell in. Like `Job`, it names its container, so a changing list cannot
@@ -104,6 +106,8 @@ pub struct State {
     /// The log line the search is on.
     pub find_at: u64 = 0
     pub disk: Option<bdock.docker.Disk> = .None
+    /// The chosen row among the volumes no container uses, on the disk screen.
+    pub vol_table: tui.kit.TableState = tui.kit.TableState.new()
     /// Work waiting for a yes. It names its container, so a changing list cannot redirect it.
     pub ask: Option<Job> = .None
     pub rows: u64 = 20
@@ -305,6 +309,40 @@ fn draw_disk(s: State, mut v: tui.View<Msg>) {
             v.text(bdock.docker.size_text(u.bytes), .{ width: .Fixed(12), align: .End, bold: true })
         }
     }
+    v.text("")
+    if d.unused.is_empty() {
+        v.text("Every volume is used by a container.", .{ dim: true })
+        return
+    }
+    let quiet = v.theme().quiet.foreground
+    let ink = v.theme().text.foreground
+    v.text("Volumes no container uses", .{ dim: true })
+    let cols: Vec<tui.kit.TableCol> = [
+        .{ title: "VOLUME", width: .Fill },
+        .{ title: "SIZE", width: .Fixed(10), align: .End },
+    ]
+    tui.kit.table_header(mut v, "vol_head", cols, s.vol_table, 1)
+    let (from, to) = s.vol_table.visible_bounds(d.unused.len(), volume_rows(s))
+    for i in from..to {
+        let vol = d.unused[i]
+        v.indexed(i) { mut v =>
+            v.row_keyed("vol", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: i == s.vol_table.selected }) { mut v =>
+                tui.kit.table_cell(mut v, one_line(vol.name), cols[0], ink, 0)
+                tui.kit.table_cell(mut v, bdock.docker.size_text(vol.bytes), cols[1], quiet, 0)
+            }
+        }
+    }
+}
+
+/// The volume rows that fit on the disk screen: the list's rows and its header's row, less the four
+/// totals, the blank line, the heading and the volumes' header. At least one.
+fn volume_rows(s: State) -> u64 {
+    if s.rows > 7 { s.rows - 6 } else { 1 }
+}
+
+/// How many volumes no container uses, as last measured.
+fn unused_count(s: State) -> u64 {
+    if s.disk is .Some(d) { d.unused.len() } else { 0 }
 }
 
 fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
@@ -355,7 +393,11 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
         } else {
             [hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("esc", "back"), hint("q", "quit")]
         },
-        .Disk => [hint("p", "clean up"), hint("esc", "back"), hint("q", "quit")],
+        .Disk => if unused_count(s) > 0 {
+            [hint("del", "remove volume"), hint("p", "clean up"), hint("esc", "back"), hint("q", "quit")]
+        } else {
+            [hint("p", "clean up"), hint("esc", "back"), hint("q", "quit")]
+        },
     }
 }
 
@@ -399,6 +441,11 @@ fn question(job: Job) -> (str, str, str) {
         }
         // Never asked: opening a page is harmless.
         .Open { url, .. } => ("Open $url?", "", "Open"),
+        .Volume { name } => (
+            "Remove volume ${one_line(name)}?",
+            "Deletes this volume and every file in it, such as a database's data. No container uses it now. This cannot be undone.",
+            "Remove",
+        ),
         .Prune => (
             "Clean up Docker?",
             "Deletes untagged images that no container uses, and build cache. Containers, networks and volumes are kept. This cannot be undone.",
@@ -460,6 +507,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     s.rows = if h > taken + 1 { h - taken } else { 1 }
     // A longer note leaves fewer rows, and the selected container must stay among them.
     s.table.clamp(s.items.len(), s.rows)
+    s.vol_table.clamp(unused_count(s), volume_rows(s))
     let danger = v.theme().danger.foreground
     let good = v.theme().ok.foreground
     v.col(.{ width: .Fill, height: .Fill, padding: .xy(1, 0) }) { mut v =>
@@ -540,6 +588,16 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
         // Only stored: a reading never moves the selection or changes the offline message.
         .Loaded(loads) => s.loads = loads,
         .Measured(disk) => {
+            // Keep the same volume chosen when a new measurement reorders the list; if it has gone,
+            // the clamp below keeps the choice in the list.
+            let name = ""
+            if s.disk is .Some(old) && s.vol_table.selected < old.unused.len() {
+                name = old.unused[s.vol_table.selected].name.clone()
+            }
+            for i in 0..disk.unused.len() {
+                if disk.unused[i].name == name { s.vol_table.selected = i }
+            }
+            s.vol_table.clamp(disk.unused.len(), volume_rows(s))
             s.disk = .Some(disk)
             if s.screen is .Disk { s.offline = "" }
         }
@@ -688,10 +746,11 @@ fn begin(mut s: State, move job: Job) {
         .Project { verb, name } => doing_text(verb, "all of $name"),
         .Prune => "Cleaning up...",
         .Open { url, .. } => "Opening $url...",
+        .Volume { name } => "Removing volume $name...",
     }
     s.busy = true
     s.unfinished = match job {
-        .Act { .. } | .Remove { .. } | .Open { .. } => "",
+        .Act { .. } | .Remove { .. } | .Open { .. } | .Volume { .. } => "",
         .Project { name, .. } => "working on all of $name",
         .Prune => "cleaning up",
     }
@@ -712,7 +771,7 @@ fn request_job(mut s: State, move job: Job) {
     let harmless = match job {
         .Act { verb, .. } => verb == "start",
         .Project { verb, .. } => verb == "start",
-        .Remove { .. } | .Prune => false,
+        .Remove { .. } | .Prune | .Volume { .. } => false,
         .Open { .. } => true,
     }
     if harmless {
@@ -738,6 +797,17 @@ fn remove_selected(mut s: State) {
         return
     }
     let job: Job = .Remove { id: c.id.clone(), name: c.name.clone() }
+    request_job(mut s, move job)
+}
+
+/// Asks to remove the chosen volume on the disk screen. Nothing to do while measuring or without one.
+fn remove_volume_selected(mut s: State) {
+    let name = ""
+    if s.disk is .Some(d) && s.vol_table.selected < d.unused.len() {
+        name = d.unused[s.vol_table.selected].name.clone()
+    }
+    if name.is_empty() { return }
+    let job: Job = .Volume { name }
     request_job(mut s, move job)
 }
 
@@ -902,6 +972,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if is_key(ev, 'd') {
             s.disk = .None
+            s.vol_table = tui.kit.TableState.new()
             go(mut s, .Disk, .Disk)
             return .Redraw
         }
@@ -942,6 +1013,11 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             request_job(mut s, .Prune)
             return .Redraw
         }
+        if is_key(ev, terminal.KEY_DELETE) {
+            remove_volume_selected(mut s)
+            return .Redraw
+        }
+        if s.vol_table.handle_key(ev, unused_count(s), volume_rows(s)) { return .Redraw }
         return .None
     }
     // Compared as typed text, because some keyboards need Shift for a slash.
@@ -1033,6 +1109,10 @@ fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.C
             }
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
             .Open { url, opened } => open_page(url, opened),
+            .Volume { name } => {
+                bdock.docker.remove_volume(sock, name)?
+                .Done("Removed volume $name")
+            }
         }
     } catch { bdock.docker.Failed { message } => .Problem(message) }
 }

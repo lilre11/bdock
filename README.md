@@ -62,7 +62,7 @@ A status is green while its container runs, and red when its health check is fai
 | `o` | Open its published port in your Windows browser, at http://localhost. With more than one, the lowest |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
-| `d` | Show disk use. Then `p` cleans up, after asking |
+| `d` | Show disk use, and the volumes no container uses. Then `p` cleans up and Del removes the chosen volume, each after asking |
 | Esc, `q` | Go back, quit |
 
 The shell and the project keys run the `docker` command, which `setup.sh` installs, on the same socket
@@ -79,7 +79,9 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 - **Clean-up is careful on purpose.** It removes only untagged images that no container uses, and build
   cache. Unlike `docker system prune`, it keeps stopped containers, because one may hold the only copy
   of its data, and networks, because a stopped container can't start again without its own. To remove
-  a finished Compose project's containers and networks, stop it with `S` and press `D`.
+  a finished Compose project's containers and networks, stop it with `S` and press `D`. Volumes are
+  never cleaned up in bulk: on the disk screen, Del removes one you no longer need, such as one left by
+  a project you removed with `D`.
 - **Docker access is powerful.** Anyone in the `docker` group effectively has root inside that Ubuntu, and
   Ubuntu can normally reach your Windows files. This is true of any Docker setup like this one. Only run
   images you trust.

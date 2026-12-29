@@ -975,3 +975,137 @@ test "small d still opens the disk screen" {
     let _ = on_key(mut s, key('d'))
     assert s.screen is .Disk && s.ask is .None
 }
+
+fn vol(name: str, bytes: u64) -> bdock.docker.Volume { bdock.docker.Volume { name: name.clone(), bytes } }
+
+fn disk_with(move unused: Vec<bdock.docker.Volume>) -> bdock.docker.Disk {
+    let none = bdock.docker.Usage { count: 0, bytes: 0 }
+    bdock.docker.Disk { images: none, containers: none, volumes: none, cache: none, unused }
+}
+
+/// The disk screen over the list of `two`, measured with `unused`.
+fn on_disk(move unused: Vec<bdock.docker.Volume>) -> State {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = update(mut s, .Measured(disk_with(unused)))
+    s
+}
+
+fn old_volumes() -> Vec<bdock.docker.Volume> { [vol("old_dbdata", 250_000_000), vol("old_cache", 1_200_000)] }
+
+test "Del on the disk screen removes the chosen volume after a yes" {
+    let s = on_disk(old_volumes())
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "old_dbdata"
+    assert s.job is .None
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Remove volume old_dbdata?") && app.contains("cannot be undone")
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Volume { name }) && name == "old_dbdata"
+    assert s.busy && s.note == "Removing volume old_dbdata..."
+    s.watch = .None
+    let _ = update(mut s, .Done("Removed volume old_dbdata"))
+    assert !s.busy && !s.note_bad
+    assert s.watch is .Some(.Disk)
+}
+
+test "Down chooses the next volume, and no cancels" {
+    let s = on_disk(old_volumes())
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "old_cache"
+    let _ = on_key(mut s, key('n'))
+    assert s.ask is .None && s.job is .None
+    let _ = on_key(mut s, key('k'))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "old_dbdata"
+}
+
+test "Del does nothing while measuring, without unused volumes, or on the logs" {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.job is .None && s.note == ""
+    let _ = update(mut s, .Measured(disk_with([])))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.job is .None && s.note == ""
+    let logs = two()
+    let _ = on_key(mut logs, key(terminal.KEY_ENTER))
+    let _ = on_key(mut logs, key(terminal.KEY_DELETE))
+    assert logs.ask is .None && logs.job is .None
+}
+
+test "Del on the disk screen waits for the last action, and q quits at once while a volume goes" {
+    let s = on_disk(old_volumes())
+    let _ = on_key(mut s, key('p'))
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Prune)
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None
+    assert s.note == "Still working on the last action" && s.note_bad
+    let _ = update(mut s, .Done("Freed 0 B"))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    let _ = on_key(mut s, key('y'))
+    assert s.busy && s.unfinished == ""
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "a new measurement keeps the chosen volume, and a gone one leaves the choice in the list" {
+    let s = on_disk([vol("a", 300), vol("b", 200), vol("c", 100)])
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Measured(disk_with([vol("big", 900), vol("a", 300), vol("b", 200), vol("c", 100)])))
+    assert s.vol_table.selected == 2
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "b"
+    let _ = on_key(mut s, key('n'))
+    let _ = update(mut s, .Measured(disk_with([vol("big", 900), vol("a", 300)])))
+    assert s.vol_table.selected == 1
+    // Opening the screen again starts at the top.
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    let _ = on_key(mut s, key('d'))
+    let _ = update(mut s, .Measured(disk_with([vol("big", 900), vol("a", 300)])))
+    assert s.vol_table.selected == 0
+}
+
+test "a failed volume removal is red and measures disk use again" {
+    let s = on_disk(old_volumes())
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    let _ = on_key(mut s, key('y'))
+    s.watch = .None
+    let _ = update(mut s, .Problem("remove old_dbdata: volume is in use - [abc]"))
+    assert !s.busy && s.note_bad && s.note.contains("volume is in use")
+    assert s.watch is .Some(.Disk)
+}
+
+test "the disk screen lists the volumes no container uses in 80 columns" {
+    let anon = "3f9c0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7"
+    let s = on_disk([vol("old_dbdata", 250_000_000), vol("old_cache", 1_200_000), vol(anon, 0)])
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Volumes no container uses")
+    assert app.contains("VOLUME") && app.contains("SIZE")
+    assert app.contains("old_dbdata") && app.contains("250.0 MB")
+    assert app.contains("old_cache") && app.contains("1.2 MB")
+    assert app.contains(anon) && app.contains("0 B")
+    assert app.contains("del remove volume") && app.contains("p clean up") && app.contains("q quit")
+    let none = on_disk([])
+    let other = tui.TestApp.new<Msg>(80, 24)
+    other.draw { mut v => draw(mut none, mut v) }
+    assert other.contains("Every volume is used by a container.")
+    assert !other.contains("del") && other.contains("p clean up") && other.contains("q quit")
+}
+
+test "a long volume list scrolls and keeps the chosen volume on screen" {
+    let many: Vec<bdock.docker.Volume> = []
+    for i in 0..30 { many.push(vol("vol_${i + 10}", 1000 - i)) }
+    let s = on_disk(many)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("vol_10") && !app.contains("vol_39")
+    let _ = on_key(mut s, key(terminal.KEY_END))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("vol_39") && !app.contains("vol_10") && app.contains("q quit")
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "vol_39"
+}
