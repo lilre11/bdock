@@ -43,6 +43,8 @@ Containers that `docker compose` started are grouped by project, A to Z, with th
 the PROJECT column; the rest come last. Within each group they are sorted by name, so a recreated
 container keeps its place.
 
+`S`, `R` and `D` always act on the whole project, including any of its containers that `/` or `f` hides.
+
 While containers are running, the CPU and MEM columns show how busy each one is, refreshed with the
 list. CPU is like `docker stats`: 100% is one full core, so a container using two cores shows 200%.
 MEM is the memory it uses, without the file cache the kernel can free at any time.
@@ -60,6 +62,8 @@ A status is green while its container runs, and red when its health check is fai
 | Del | Remove it for good, after asking. It has to be stopped, and its volumes are kept |
 | `x` | Open a shell in it: bash if it has one, otherwise sh. Type exit to come back |
 | `o` | Open its published port in your Windows browser, at http://localhost. With more than one, the lowest |
+| `/` | Find containers by name, image or project. The list narrows as you type; Enter keeps it that way and Esc shows all again |
+| `f` | Show only running containers, then only stopped ones, then all |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
 | `d` | Show disk use, and the volumes no container uses; `i` shows such images instead and `v` the volumes again. Then `p` cleans up and Del removes the chosen volume or image, each after asking |

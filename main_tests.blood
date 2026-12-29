@@ -1408,3 +1408,131 @@ test "a group action waits for the last action, and ends with the usual notes" {
     assert !bad.busy && bad.note_bad
     assert bad.note.contains("fake failure")
 }
+
+/// Two projects and a container of its own: shop-web and solo run, shop-db and blog-db do not.
+fn mixed() -> State {
+    let web = in_project("a1", "shop-web", "shop")
+    let db = in_project("b2", "shop-db", "shop")
+    db.state = "exited"
+    db.image = "postgres:16"
+    let blog = in_project("c3", "blog-db", "blog")
+    blog.state = "exited"
+    let s = State {}
+    let _ = update(mut s, .Listed([web, db, blog, box_of("d4", "solo", "running")]))
+    s
+}
+
+fn shown(s: State) -> str {
+    let names: Vec<str> = []
+    for c in s.view { names.push(c.name.clone()) }
+    std.text.join(names, " ")
+}
+
+test "a search narrows the list by name, image or project as it is typed, whatever the case" {
+    let s = mixed()
+    typing(mut s, "/SHOP")
+    assert s.finding && shown(s) == "shop-web shop-db"
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Find: SHOP_") && app.contains("esc show all")
+    assert app.contains("2 running, 4 total  (showing 2: with SHOP)")
+    assert !app.contains("solo")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert !s.finding && shown(s) == "shop-web shop-db"
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert shown(s) == "shop-web shop-db blog-db solo"
+    typing(mut s, "/postgres")
+    assert shown(s) == "shop-db"
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !s.finding && s.view.len() == 4
+}
+
+test "typing a list search takes every key, and Backspace widens it" {
+    let s = mixed()
+    typing(mut s, "/sdq")
+    assert s.list_find == "sdq" && s.view.is_empty() && s.screen is .List
+    assert s.job is .None && s.ask is .None
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("No container matches")
+    // Nothing is selected, so no key acts.
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let keys: [u32; 7] = ['s', 'r', 'S', 'D', 'x', 'o', terminal.KEY_DELETE]
+    for k in keys { let _ = on_key(mut s, key(k)) }
+    assert s.job is .None && s.ask is .None && s.shell is .None
+    typing(mut s, "/")
+    let _ = on_key(mut s, key(terminal.KEY_BACKSPACE))
+    let _ = on_key(mut s, key(terminal.KEY_BACKSPACE))
+    assert s.list_find == "s" && s.view.len() == 3
+}
+
+test "f steps through running, stopped and all, together with a search" {
+    let s = mixed()
+    let _ = on_key(mut s, key('f'))
+    assert shown(s) == "shop-web solo"
+    let _ = on_key(mut s, key('f'))
+    assert shown(s) == "shop-db blog-db"
+    typing(mut s, "/blog")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert shown(s) == "blog-db"
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("(showing 1: stopped, with blog)")
+    let _ = on_key(mut s, key('f'))
+    assert s.show is .All && shown(s) == "blog-db"
+}
+
+test "in a narrowed list, keys act on the container that is shown as selected" {
+    let s = mixed()
+    let _ = on_key(mut s, key('f'))
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('r'))
+    assert s.ask is .Some(.Act { verb, id, .. }) && verb == "restart" && id == "d4"
+    let _ = on_key(mut s, key('n'))
+    // Showing all again keeps it selected.
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.view[s.table.selected].id == "d4" && s.view.len() == 4
+    typing(mut s, "/blog")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Remove { id, .. }) && id == "c3"
+}
+
+test "a container that stops passing the filter is not swapped for its neighbour" {
+    let s = mixed()
+    let _ = on_key(mut s, key('f'))
+    let web = in_project("a1", "shop-web", "shop")
+    web.state = "exited"
+    let _ = update(mut s, .Listed([web, box_of("d4", "solo", "running")]))
+    assert shown(s) == "solo" && s.lost
+    let _ = on_key(mut s, key('s'))
+    assert s.ask is .None && s.job is .None && s.note.contains("gone from this list")
+}
+
+test "project keys count the containers a filter hides" {
+    // Only the stopped shop-db is shown, but shop-web still runs.
+    let s = mixed()
+    typing(mut s, "/shop-db")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let _ = on_key(mut s, key('D'))
+    assert s.ask is .None && s.note.contains("shop is still running")
+    let _ = on_key(mut s, key('S'))
+    assert s.ask is .Some(.Project { verb, name }) && verb == "stop" && name == "shop"
+    // The same for a group Compose cannot see, which carries its containers' ids.
+    let p = cloud("exited")
+    typing(mut p, "/studio")
+    let _ = on_key(mut p, key(terminal.KEY_ENTER))
+    let _ = on_key(mut p, key('D'))
+    let want: Vec<str> = ["p1", "p2", "p3"]
+    assert p.ask is .Some(.Group { ids, .. }) && ids == want
+}
+
+test "the / find hint shows only where the other hints leave room" {
+    let s = mixed()
+    let narrow = tui.TestApp.new<Msg>(80, 20)
+    narrow.draw { mut v => draw(mut s, mut v) }
+    assert !narrow.contains("/ find") && narrow.contains("q quit")
+    let wide = tui.TestApp.new<Msg>(110, 20)
+    wide.draw { mut v => draw(mut s, mut v) }
+    assert wide.contains("/ find") && wide.contains("S/R/D project") && wide.contains("q quit")
+}
