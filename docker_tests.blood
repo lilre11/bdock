@@ -344,3 +344,52 @@ test "missing or odd details do not crash" {
         """).view_of())?
     assert d.health is .Some(h) && h.status == "starting" && h.last is .None
 }
+
+test "splits Docker's timestamps off log lines, and a line without one keeps the time before it" {
+    let t = "2026-12-29T09:26:32.013063950Z"
+    let got = stamped("web", ["$t hello", "loose", "$t ", "$t"])
+    assert got.len() == 4
+    assert got[0].at == t && got[0].text == "hello" && got[0].name == "web"
+    assert got[1].at == t && got[1].text == "loose"
+    assert got[2].text == ""
+    // Too short to have the space that ends a timestamp, so it is text.
+    assert got[3].text == t
+}
+
+fn stamps(name: str, times: Vec<str>) -> Vec<Stamped> {
+    let out: Vec<Stamped> = []
+    for t in times { out.push(Stamped { at: t.clone(), name: name.clone(), text: "$name$t" }) }
+    out
+}
+
+fn texts(lines: Vec<Stamped>) -> str {
+    let out: Vec<str> = []
+    for l in lines { out.push(l.text.clone()) }
+    std.text.join(out, " ")
+}
+
+test "merges logs by time and keeps only the latest" {
+    let groups: Vec<Vec<Stamped>> = [stamps("a", ["1", "4", "5"]), stamps("b", ["2", "3", "6"]), stamps("c", [])]
+    assert texts(merged(groups, 10)) == "a1 b2 b3 a4 a5 b6"
+    assert texts(merged(groups, 3)) == "a4 a5 b6"
+    assert merged([], 3).is_empty()
+    // The same time keeps the containers' order, and one container's lines never swap.
+    assert texts(merged([stamps("a", ["1", "1"]), stamps("b", ["1"])], 10)) == "a1 a1 b1"
+    assert texts(merged([stamps("a", ["5", "2"]), stamps("b", ["3"])], 10)) == "a5 a2 b3"
+}
+
+test "leaves the project out of a container's short name" {
+    assert short_name("shop-web-1", "shop") == "web-1"
+    assert short_name("shopping", "shop") == "shopping"
+    assert short_name("shop-", "shop") == "shop-"
+}
+
+test "reads the engine's version and maker" {
+    let json = """
+        {"Platform":{"Name":"Docker Desktop 4.50.0"},"Version":"29.1.3"}
+        """
+    let e = parse_engine(b(json).view_of())?
+    assert e.version == "29.1.3" && e.platform == "Docker Desktop 4.50.0"
+    let bare = parse_engine(b("{}").view_of())?
+    assert bare.version == "" && bare.platform == ""
+}
