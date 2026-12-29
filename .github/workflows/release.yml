@@ -1,0 +1,57 @@
+# Pushing a tag such as v0.6.0 builds the downloads and drafts a release with them. Nobody sees the
+# draft, and setup.sh does not use it, until you publish it on GitHub.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  # Only builds, to show that a change to the release files works before a tag needs them.
+  pull_request:
+    paths: [release.sh, .github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag names the version in package.blood
+        if: github.event_name == 'push'
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^ *version: "\(.*\)".*/\1/p' package.blood)"
+      # The installer, not Blood's own action, because release.sh needs Blood in ~/.blood. It checks
+      # the download against the release's SHA-256 list. The same commit as in test.yml.
+      - run: |
+          curl -fsSL -o "$RUNNER_TEMP/install-blood.sh" https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' package.blood)"
+      - run: bash release.sh
+      - run: cd dist && sha256sum -c SHA256SUMS.txt
+      # Its own job writes the release, so that nothing which builds can change the repository.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "bdock ${GITHUB_REF_NAME#v}" \
+            dist/bdock-linux-x86_64 dist/bdock-linux-arm64 dist/SHA256SUMS.txt dist/THIRD-PARTY-LICENSES.txt
