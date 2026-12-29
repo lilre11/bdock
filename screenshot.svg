@@ -62,12 +62,12 @@
 <text x="385.6" y="337.0" textLength="42.0" fill="#9a9fa6">shell</text>
 <text x="444.4" y="337.0" textLength="8.4" fill="#e8605b" font-weight="700">o</text>
 <text x="461.2" y="337.0" textLength="25.2" fill="#9a9fa6">web</text>
-<text x="503.2" y="337.0" textLength="8.4" fill="#e8605b" font-weight="700">/</text>
-<text x="520.0" y="337.0" textLength="33.6" fill="#9a9fa6">find</text>
-<text x="570.4" y="337.0" textLength="42.0" fill="#e8605b" font-weight="700">enter</text>
-<text x="620.8" y="337.0" textLength="33.6" fill="#9a9fa6">logs</text>
-<text x="671.2" y="337.0" textLength="8.4" fill="#e8605b" font-weight="700">d</text>
-<text x="688.0" y="337.0" textLength="33.6" fill="#9a9fa6">disk</text>
+<text x="503.2" y="337.0" textLength="42.0" fill="#e8605b" font-weight="700">enter</text>
+<text x="553.6" y="337.0" textLength="33.6" fill="#9a9fa6">logs</text>
+<text x="604.0" y="337.0" textLength="8.4" fill="#e8605b" font-weight="700">d</text>
+<text x="620.8" y="337.0" textLength="33.6" fill="#9a9fa6">disk</text>
+<text x="671.2" y="337.0" textLength="8.4" fill="#e8605b" font-weight="700">?</text>
+<text x="688.0" y="337.0" textLength="33.6" fill="#9a9fa6">keys</text>
 <text x="738.4" y="337.0" textLength="8.4" fill="#e8605b" font-weight="700">q</text>
 <text x="755.2" y="337.0" textLength="33.6" fill="#9a9fa6">quit</text>
 </g></svg>
