@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -18,6 +22,14 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld
       # Blood's own action. It installs the version that package.blood asks for.
       - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        if: runner.arch != 'ARM64'
+      # That action refuses ARM Linux (anomalyco/blood issue 3297), so run the installer it uses,
+      # from the same commit. It checks the download against the release's SHA-256 list.
+      - if: runner.arch == 'ARM64'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install-blood.sh" https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' package.blood)"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: blood test
       - run: blood build bdock.main -o bdock
