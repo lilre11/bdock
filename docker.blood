@@ -39,6 +39,13 @@ pub struct Volume {
     pub bytes: u64
 }
 
+/// An image and the bytes removing it would free.
+pub struct Image {
+    pub id: str
+    pub name: str
+    pub bytes: u64
+}
+
 pub struct Disk {
     pub images: Usage
     pub containers: Usage
@@ -46,6 +53,8 @@ pub struct Disk {
     pub cache: Usage
     /// The volumes no container uses, running or stopped: largest first, then by name.
     pub unused: Vec<Volume> = []
+    /// The images no container is made from, running or stopped: largest first, then by name.
+    pub unused_images: Vec<Image> = []
 }
 
 /// What went wrong, in words the user can act on.
@@ -455,6 +464,65 @@ fn unused_volumes(v: std.json.Value) -> Vec<Volume> {
     out
 }
 
+/// The first real tag of image `x`, or `<none> ` and the short id when it has none.
+fn image_name(x: std.json.Value) -> str {
+    if x.get_view("RepoTags") is .Some(tags) {
+        for i in 0..tags.len() {
+            if tags.at_view(i) is .Some(t) {
+                let tag = t.as_str() ?? ""
+                if !tag.is_empty() && tag != "<none>:<none>" { return tag }
+            }
+        }
+    }
+    let id = text_at(x, "Id")
+    if id.starts_with("sha256:") { id = id[7..id.len()].clone() }
+    if id.len() > 12 { id = id[0..12].clone() }
+    "<none> $id"
+}
+
+/// The bytes removing image `x` frees: what it does not share with other images, as the
+/// "UNIQUE SIZE" of `docker system df -v`. An unknown or odd shared size counts as nothing shared.
+fn image_bytes(x: std.json.Value) -> u64 {
+    let size = number_at(x, "Size")
+    if x.get_view("SharedSize") is .Some(s) && s.as_u64() is .Some(shared) && shared <= size {
+        return size - shared
+    }
+    size
+}
+
+/// Whether image `a` is listed before `b`: larger first, then A to Z.
+fn bigger_image(a: Image, b: Image) -> bool {
+    if a.bytes != b.bytes { return a.bytes > b.bytes }
+    before(a.name, b.name)
+}
+
+/// The images that Docker counts no container for in `Containers`. A stopped container's image
+/// counts as used, since it needs it to start again. An image without a count, or with -1 (Docker
+/// did not count), is left out, so it is never offered for removal.
+fn unused_images(v: std.json.Value) -> Vec<Image> {
+    let out: Vec<Image> = []
+    if v.get_view("Images") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(x) {
+                // Not number_at: a missing count must not read as 0.
+                if x.get_view("Containers") is .Some(c) && c.as_u64() is .Some(n) && n == 0 {
+                    let img = Image { id: text_at(x, "Id"), name: image_name(x), bytes: image_bytes(x) }
+                    // Insertion sort, like `unused_volumes`.
+                    let at = out.len()
+                    for k in 0..out.len() {
+                        if bigger_image(img, out[k]) {
+                            at = k
+                            break
+                        }
+                    }
+                    let _ = try out.insert(at, move img)
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_disk(body: [u8]) -> Disk fails { Failed } {
     let v = parse_body(body)?
     let images = usage_of(v, "Images", { _ => 0 })
@@ -468,6 +536,7 @@ pub fn parse_disk(body: [u8]) -> Disk fails { Failed } {
         }),
         cache: usage_of(v, "BuildCache", { x => number_at(x, "Size") }),
         unused: unused_volumes(v),
+        unused_images: unused_images(v),
     }
 }
 
@@ -480,6 +549,12 @@ pub fn disk(sock: str) -> Disk needs { std.sys.Unix, std.sys.Net, std.sys.Clock 
 /// uses, which is what we want if one started using it since disk use was measured.
 pub fn remove_volume(sock: str, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
     let _ = request(sock, "DELETE", "/volumes/$name", 0)?
+}
+
+/// Deletes image `id`. Without `force`, Docker refuses (409) an image that a container now uses, or
+/// one with more than one tag, rather than only untagging it; either way the user sees its message.
+pub fn remove_image(sock: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let _ = request(sock, "DELETE", "/images/$id", 0)?
 }
 
 /// What clean-up removes: untagged images that no container uses, and build cache.

@@ -1109,3 +1109,199 @@ test "a long volume list scrolls and keeps the chosen volume on screen" {
     let _ = on_key(mut s, key(terminal.KEY_DELETE))
     assert s.ask is .Some(.Volume { name }) && name == "vol_39"
 }
+
+fn img(id: str, name: str, bytes: u64) -> bdock.docker.Image { bdock.docker.Image { id: id.clone(), name: name.clone(), bytes } }
+
+fn disk_full(move unused: Vec<bdock.docker.Volume>, move images: Vec<bdock.docker.Image>) -> bdock.docker.Disk {
+    let d = disk_with(unused)
+    d.unused_images = images
+    d
+}
+
+fn old_images() -> Vec<bdock.docker.Image> {
+    [img("sha256:p1", "supabase/postgres:15.1.0.147", 1_100_000_000), img("sha256:n2", "node:20", 350_000_000)]
+}
+
+/// The disk screen over the list of `two`, measured with two volumes and `images`, showing images.
+fn on_images(move images: Vec<bdock.docker.Image>) -> State {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = update(mut s, .Measured(disk_full(old_volumes(), images)))
+    let _ = on_key(mut s, key('i'))
+    s
+}
+
+test "i then Del on the disk screen removes the chosen image after a yes" {
+    let s = on_images(old_images())
+    assert s.disk_images
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Image { id, name }) && id == "sha256:p1" && name == "supabase/postgres:15.1.0.147"
+    assert s.job is .None
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Remove image supabase/postgres:15.1.0.147?") && app.contains("pull or build it again")
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Image { id, name }) && id == "sha256:p1" && name == "supabase/postgres:15.1.0.147"
+    assert s.busy && s.note == "Removing image supabase/postgres:15.1.0.147..."
+    s.watch = .None
+    let _ = update(mut s, .Done("Removed image supabase/postgres:15.1.0.147"))
+    assert !s.busy && !s.note_bad
+    assert s.watch is .Some(.Disk)
+}
+
+test "Down chooses the next image, and v goes back to the volumes" {
+    let s = on_images(old_images())
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Image { id, name }) && id == "sha256:n2" && name == "node:20"
+    let _ = on_key(mut s, key('n'))
+    assert s.ask is .None && s.job is .None
+    let _ = on_key(mut s, key('v'))
+    assert !s.disk_images
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "old_dbdata"
+}
+
+test "each view keeps its own choice while switching" {
+    let s = on_disk(old_volumes())
+    let _ = update(mut s, .Measured(disk_full(old_volumes(), old_images())))
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('i'))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Image { id, .. }) && id == "sha256:p1"
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('v'))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "old_cache"
+    let _ = on_key(mut s, key('n'))
+    // i twice is still the images, with their choice in place.
+    let _ = on_key(mut s, key('i'))
+    assert on_key(mut s, key('i')) is .None
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Image { id, .. }) && id == "sha256:n2"
+}
+
+test "Del on the images does nothing while measuring or without unused images" {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = on_key(mut s, key('i'))
+    assert s.disk_images
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.job is .None && s.note == ""
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Measuring disk use...")
+    let _ = update(mut s, .Measured(disk_full(old_volumes(), [])))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.job is .None && s.note == ""
+}
+
+test "Del on the images waits for the last action, and q quits at once while an image goes" {
+    let s = on_images(old_images())
+    let _ = on_key(mut s, key('p'))
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Prune)
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None
+    assert s.note == "Still working on the last action" && s.note_bad
+    let _ = update(mut s, .Done("Freed 0 B"))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Image { .. })
+    assert s.busy && s.unfinished == ""
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "a new measurement keeps the chosen image by id, and a gone one leaves the choice in the list" {
+    let s = on_images([img("sha256:a", "a:1", 300), img("sha256:b", "b:1", 200), img("sha256:c", "c:1", 100)])
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Measured(disk_full(old_volumes(), [
+        img("sha256:big", "big:1", 900), img("sha256:a", "a:1", 300), img("sha256:b", "b:1", 200), img("sha256:c", "c:1", 100),
+    ])))
+    assert s.img_table.selected == 2
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Image { id, .. }) && id == "sha256:b"
+    let _ = on_key(mut s, key('n'))
+    let _ = update(mut s, .Measured(disk_full(old_volumes(), [img("sha256:big", "big:1", 900), img("sha256:a", "a:1", 300)])))
+    assert s.img_table.selected == 1
+    // The volume choice is untouched by it.
+    assert s.vol_table.selected == 0
+}
+
+test "a failed image removal is red and measures disk use again" {
+    let s = on_images(old_images())
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    let _ = on_key(mut s, key('y'))
+    s.watch = .None
+    let _ = update(mut s, .Problem("conflict: unable to delete 1a2b3c4d5e6f (must be forced) - image is being used by stopped container abc"))
+    assert !s.busy && s.note_bad && s.note.contains("must be forced")
+    assert s.watch is .Some(.Disk)
+}
+
+test "Esc and d again start on the volumes, at the top of both" {
+    let s = on_images(old_images())
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.screen is .List
+    let _ = on_key(mut s, key('d'))
+    assert !s.disk_images && s.img_table.selected == 0
+    let _ = update(mut s, .Measured(disk_full(old_volumes(), old_images())))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Volume { name }) && name == "old_dbdata"
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key('i'))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Image { id, .. }) && id == "sha256:p1"
+}
+
+test "i and v do nothing on the list" {
+    let s = two()
+    assert on_key(mut s, key('i')) is .None
+    assert on_key(mut s, key('v')) is .None
+    assert s.screen is .List && !s.disk_images
+    assert s.ask is .None && s.job is .None
+}
+
+test "the image view lists the images no container uses in 80 columns" {
+    let s = on_images([
+        img("sha256:p1", "supabase/postgres:15.1.0.147", 1_100_000_000),
+        img("sha256:n2", "node:20", 350_000_000),
+        img("sha256:3f", "<none> 3f9c0a1b2c3d", 12_000_000),
+    ])
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Images no container uses") && !app.contains("Volumes no container uses")
+    assert app.contains("IMAGE") && app.contains("SIZE")
+    assert app.contains("supabase/postgres:15.1.0.147") && app.contains("1.1 GB")
+    assert app.contains("node:20") && app.contains("350.0 MB")
+    assert app.contains("<none> 3f9c0a1b2c3d") && app.contains("12.0 MB")
+    assert app.contains("del remove image  v volumes  p clean up  esc back  q quit")
+    let none = on_images([])
+    let other = tui.TestApp.new<Msg>(80, 24)
+    other.draw { mut v => draw(mut none, mut v) }
+    assert other.contains("Every image is used by a container.")
+    assert !other.contains("del") && other.contains("v volumes  p clean up  esc back  q quit")
+    let vols = on_disk(old_volumes())
+    let third = tui.TestApp.new<Msg>(80, 24)
+    third.draw { mut v => draw(mut vols, mut v) }
+    assert third.contains("del remove volume  i images  p clean up  esc back  q quit")
+    let empty = on_disk([])
+    let fourth = tui.TestApp.new<Msg>(80, 24)
+    fourth.draw { mut v => draw(mut empty, mut v) }
+    assert fourth.contains("i images  p clean up  esc back  q quit") && !fourth.contains("del")
+}
+
+test "a long image list scrolls and keeps the chosen image on screen" {
+    let many: Vec<bdock.docker.Image> = []
+    for i in 0..30 { many.push(img("sha256:${i + 10}", "img_${i + 10}:1", 1000 - i)) }
+    let s = on_images(many)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("img_10:1") && !app.contains("img_39:1")
+    let _ = on_key(mut s, key(terminal.KEY_END))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("img_39:1") && !app.contains("img_10:1") && app.contains("q quit")
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Image { id, .. }) && id == "sha256:39"
+}

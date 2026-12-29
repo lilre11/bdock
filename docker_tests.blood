@@ -219,3 +219,59 @@ test "no volumes, or a null list, means none unused" {
     let e = parse_disk(b("{}").view_of())?
     assert e.unused.is_empty()
 }
+
+test "lists only the images no container uses" {
+    let json = """
+        {"Images":[{"Id":"sha256:aaa","RepoTags":["free:1"],"Size":40,"Containers":0},{"Id":"sha256:bbb","RepoTags":["used:1"],"Size":30,"Containers":1},{"Id":"sha256:ccc","RepoTags":["unknown:1"],"Size":20,"Containers":-1},{"Id":"sha256:ddd","RepoTags":["nocount:1"],"Size":10}]}
+        """
+    let d = parse_disk(b(json).view_of())?
+    assert d.unused_images.len() == 1
+    assert d.unused_images[0].id == "sha256:aaa" && d.unused_images[0].name == "free:1"
+    // The total still counts every image.
+    assert d.images.count == 4
+}
+
+test "names an image by its first real tag, or by its short id" {
+    let json = """
+        {"Images":[{"Id":"sha256:1","RepoTags":["postgres:15"],"Size":60,"Containers":0},{"Id":"sha256:2","RepoTags":["<none>:<none>","app:dev"],"Size":50,"Containers":0},{"Id":"sha256:3f9c0a1b2c3d4e5f60718293","RepoTags":null,"Size":40,"Containers":0},{"Id":"sha256:4f9c0a1b2c3d4e5f60718293","RepoTags":[],"Size":30,"Containers":0},{"Id":"sha256:5f9c0a1b2c3d4e5f60718293","RepoTags":["<none>:<none>"],"Size":20,"Containers":0}]}
+        """
+    let d = parse_disk(b(json).view_of())?
+    assert d.unused_images.len() == 5
+    assert d.unused_images[0].name == "postgres:15"
+    assert d.unused_images[1].name == "app:dev"
+    assert d.unused_images[2].name == "<none> 3f9c0a1b2c3d"
+    assert d.unused_images[3].name == "<none> 4f9c0a1b2c3d"
+    assert d.unused_images[4].name == "<none> 5f9c0a1b2c3d"
+    assert d.unused_images[4].id == "sha256:5f9c0a1b2c3d4e5f60718293"
+}
+
+test "an image's size is what removing it frees" {
+    let json = """
+        {"Images":[{"Id":"sha256:a","RepoTags":["shared:1"],"Size":1000,"SharedSize":400,"Containers":0},{"Id":"sha256:b","RepoTags":["unknown:1"],"Size":1000,"SharedSize":-1,"Containers":0},{"Id":"sha256:c","RepoTags":["missing:1"],"Size":1000,"Containers":0},{"Id":"sha256:d","RepoTags":["odd:1"],"Size":1000,"SharedSize":2000,"Containers":0},{"Id":"sha256:e","RepoTags":["nosize:1"],"Size":-1,"SharedSize":-1,"Containers":0}]}
+        """
+    let d = parse_disk(b(json).view_of())?
+    assert d.unused_images.len() == 5
+    assert d.unused_images[0].name == "missing:1" && d.unused_images[0].bytes == 1000
+    assert d.unused_images[1].name == "odd:1" && d.unused_images[1].bytes == 1000
+    assert d.unused_images[2].name == "unknown:1" && d.unused_images[2].bytes == 1000
+    assert d.unused_images[3].name == "shared:1" && d.unused_images[3].bytes == 600
+    assert d.unused_images[4].name == "nosize:1" && d.unused_images[4].bytes == 0
+}
+
+test "unused images are largest first, then by name, and a null list means none" {
+    let json = """
+        {"Images":[{"Id":"sha256:s","RepoTags":["small:1"],"Size":5,"Containers":0},{"Id":"sha256:b","RepoTags":["b_big:1"],"Size":250,"Containers":0},{"Id":"sha256:a","RepoTags":["a_big:1"],"Size":250,"Containers":0}]}
+        """
+    let d = parse_disk(b(json).view_of())?
+    assert d.unused_images.len() == 3
+    assert d.unused_images[0].name == "a_big:1"
+    assert d.unused_images[1].name == "b_big:1"
+    assert d.unused_images[2].name == "small:1"
+    let nulls = """
+        {"Images":null}
+        """
+    let e = parse_disk(b(nulls).view_of())?
+    assert e.unused_images.is_empty() && e.images.count == 0
+    let f = parse_disk(b("{}").view_of())?
+    assert f.unused_images.is_empty()
+}
