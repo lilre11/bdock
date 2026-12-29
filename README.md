@@ -64,7 +64,8 @@ A status is green while its container runs, and red when its health check is fai
 | Esc, `q` | Go back, quit |
 
 The shell and the project keys run the `docker` command, which `setup.sh` installs, on the same socket
-as bdock. The project keys also need Docker Compose, which it installs too. They work without the
+as bdock. If the shell could not open, the note at the bottom says so with docker's exit code. The
+project keys also need Docker Compose, which it installs too. They work without the
 compose file and follow its start order. As with `docker compose`, starting or restarting a project
 also runs its finished one-off containers again.
 
