@@ -8,7 +8,7 @@ Run Docker on Windows without Docker Desktop, and manage it from a tiny terminal
 There are two parts, and you can use either one alone:
 
 - **`setup.sh`** installs Docker Engine inside Ubuntu on WSL2 and can keep it running in the background.
-- **`bdock`** is a single 1.4 MB program that lists containers, starts and stops them, follows logs and
+- **`bdock`** is a single 1.5 MB program that lists containers, starts and stops them, follows logs and
   frees disk space. It talks straight to Docker's socket.
 
 This is a young hobby project on a pre-alpha language. If you want something mature, use
@@ -43,7 +43,7 @@ Containers that `docker compose` started are grouped by project, A to Z, with th
 the PROJECT column; the rest come last. Within each group they are sorted by name, so a recreated
 container keeps its place.
 
-`S`, `R` and `D` always act on the whole project, including any of its containers that `/` or `f` hides.
+`S`, `A`, `R` and `D` always act on the whole project, including any of its containers that `/` or `f` hides.
 
 While containers are running, the CPU and MEM columns show how busy each one is, refreshed with the
 list. CPU is like `docker stats`: 100% is one full core, so a container using two cores shows 200%.
@@ -60,6 +60,7 @@ commands, which often hold passwords.
 | `s` | Start it, or stop it after asking |
 | `r` | Restart it, after asking |
 | `S` | Stop its whole Compose project after asking, or start it if none of it is running |
+| `A` | Start the stopped rest of its Compose project, after asking. What already runs is left alone |
 | `R` | Restart its whole Compose project, after asking |
 | `D` | Remove its whole Compose project for good, after asking: its containers and the networks Compose made. All of it has to be stopped, and volumes and images are kept |
 | Del | Remove it for good, after asking. It has to be stopped, and its volumes are kept |
@@ -70,6 +71,7 @@ commands, which often hold passwords.
 | `f` | Show only running containers, then only stopped ones, then all |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
+| `c` | In the logs, copy the last 500 lines to the Windows clipboard, not only those on the screen |
 | `d` | Show disk use, and the volumes no container uses; `i` shows such images instead and `v` the volumes again. Then `p` cleans up and Del removes the chosen volume or image, each after asking |
 | `?` | Show the keys of the current screen |
 | Esc, `q` | Go back, quit |
@@ -78,12 +80,13 @@ The shell and the project keys run the `docker` command, which `setup.sh` instal
 as bdock. If the shell could not open, the note at the bottom says so with docker's exit code. The
 project keys also need Docker Compose, which it installs too. They work without the
 compose file and follow its start order. As with `docker compose`, starting or restarting a project
-also runs its finished one-off containers again. `o` asks Windows to open the page, so it
-needs WSL; elsewhere the note shows the address to open yourself.
+also runs its finished one-off containers again. `o` and `c`
+use Windows' own `explorer.exe` and `clip.exe`, so they need WSL. Elsewhere the note for `o` shows the
+address to open yourself.
 
 Some tools, such as the Supabase CLI, label their containers as a Compose project without
-using Compose, so `docker compose` can't find them. bdock still groups them, and there `S`, `R`
-and `D` act on each container directly, A to Z by name, without the `docker` command. `D` keeps
+using Compose, so `docker compose` can't find them. bdock still groups them, and there `S`,
+`A`, `R` and `D` act on each container directly, A to Z by name, without the `docker` command. `D` keeps
 their network.
 
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
@@ -111,6 +114,7 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
 Install Blood 0.0.25 and `sudo apt install clang lld`, then run `bash build.sh`. It runs the tests, builds
 `bdock` and installs it into `~/.local/bin`. `bash release.sh` builds the portable downloads in Docker.
+Pushing a version tag, such as `v0.6.0`, makes GitHub run it and draft a release with the result.
 
 | File | What's in it |
 | --- | --- |

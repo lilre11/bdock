@@ -2,10 +2,13 @@
 namespace bdock
 
 /// The same as in package.blood, which a program cannot read. CI and release.sh compare the two.
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 const LOG_LINES: u64 = 500
 const REFRESH_NS: u64 = 1_500_000_000
+
+/// How long Windows may take to accept a copy, so that a stuck one does not hold up other work.
+const COPY_PATIENCE_NS: u64 = 10_000_000_000
 
 /// What the refresher should keep up to date.
 pub enum Watch {
@@ -28,6 +31,8 @@ pub enum Job {
     Prune
     /// Opens `url` in the Windows browser. `opened` is the note once it is open.
     Open { url: str, opened: str }
+    /// Puts `bytes`, from `clip_bytes`, on the Windows clipboard. `copied` is the note once it is there.
+    Copy { bytes: Vec<u8>, copied: str }
     /// Deletes a volume that no container used when disk use was measured.
     Volume { name: str }
     /// Deletes an image that no container was made from when disk use was measured. It carries the
@@ -492,6 +497,7 @@ pub fn help_lines(screen: Screen, cols: u64) -> Vec<Line> {
             ("x", "Open a shell in it. Type exit to come back"),
             ("o", "Open its published port in your Windows browser"),
             ("S", "Stop its whole project after asking, or start a stopped one"),
+            ("A", "Start the stopped rest of its project, after asking"),
             ("R", "Restart its whole project, after asking"),
             ("D", "Remove its whole project once it is stopped, after asking"),
             ("/", "Find containers by name, image or project"),
@@ -505,6 +511,7 @@ pub fn help_lines(screen: Screen, cols: u64) -> Vec<Line> {
             ("End", "Follow new lines again"),
             ("/", "Find text in the last 500 lines"),
             ("n, N", "Go to the next older or newer line with it"),
+            ("c", "Copy these lines, up to 500, to the Windows clipboard"),
             ("Esc", "End the search, then go back to the list"),
         ],
         .Disk => [
@@ -645,12 +652,12 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
         } else if !s.find.is_empty() {
             [
                 hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("end", "follow"),
-                hint("esc", "end search"), hint("?", "keys"), hint("q", "quit"),
+                hint("c", "copy"), hint("esc", "end search"), hint("?", "keys"), hint("q", "quit"),
             ]
         } else {
             [
-                hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("esc", "back"),
-                hint("?", "keys"), hint("q", "quit"),
+                hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("c", "copy"),
+                hint("esc", "back"), hint("?", "keys"), hint("q", "quit"),
             ]
         },
         .Disk => {
@@ -719,6 +726,8 @@ fn question(job: Job) -> (str, str, str) {
             let who = one_line(name)
             if verb == "restart" {
                 ("Restart all of $who?", "Every container in this Compose project goes offline for a moment, and finished ones run again. Work they have not saved yet may be lost.", "Restart")
+            } else if verb == "start" {
+                ("Start the rest of $who?", "Starts every stopped container in this Compose project. Finished ones, such as a one-off setup, run again. Those already running are left alone.", "Start")
             } else if verb == "down" {
                 ("Remove all of $who?", "Deletes every container in this Compose project, any files kept only inside them, and the networks Compose made for it. Volumes and images are kept. This cannot be undone.", "Remove")
             } else {
@@ -729,14 +738,17 @@ fn question(job: Job) -> (str, str, str) {
             let who = one_line(name)
             if verb == "restart" {
                 ("Restart all of $who?", "Every container in this group goes offline for a moment, and finished ones run again. Work they have not saved yet may be lost.", "Restart")
+            } else if verb == "start" {
+                ("Start the rest of $who?", "Starts every stopped container in this group. Finished ones, such as a one-off setup, run again. Those already running are left alone.", "Start")
             } else if verb == "down" {
                 ("Remove all of $who?", "Deletes every container in this group and any files kept only inside them. Its networks, volumes and images are kept. This cannot be undone.", "Remove")
             } else {
                 ("Stop all of $who?", "Every container in this group goes offline until you start it again, and work they have not saved yet may be lost.", "Stop")
             }
         }
-        // Never asked: opening a page is harmless.
+        // Never asked: opening a page and copying are harmless.
         .Open { url, .. } => ("Open $url?", "", "Open"),
+        .Copy { .. } => ("Copy the log?", "", "Copy"),
         .Volume { name } => (
             "Remove volume ${one_line(name)}?",
             "Deletes this volume and every file in it, such as a database's data. No container uses it now. This cannot be undone.",
@@ -1124,12 +1136,13 @@ fn begin(mut s: State, move job: Job) {
         .Group { verb, name, .. } => doing_text(verb, "all of $name"),
         .Prune => "Cleaning up...",
         .Open { url, .. } => "Opening $url...",
+        .Copy { .. } => "Copying...",
         .Volume { name } => "Removing volume $name...",
         .Image { name, .. } => "Removing image $name...",
     }
     s.busy = true
     s.unfinished = match job {
-        .Act { .. } | .Remove { .. } | .Open { .. } | .Volume { .. } | .Image { .. } => "",
+        .Act { .. } | .Remove { .. } | .Open { .. } | .Copy { .. } | .Volume { .. } | .Image { .. } => "",
         .Project { name, .. } | .Group { name, .. } => "working on all of $name",
         .Prune => "cleaning up",
     }
@@ -1141,23 +1154,24 @@ fn answer_yes(mut s: State) {
     if std.mem.take(mut s.ask) is .Some(job) { begin(mut s, move job) }
 }
 
-/// Starting and opening a page are harmless, so they happen at once. Everything else asks first.
+/// Starting, opening a page and copying are harmless, so they happen at once. Everything else asks first.
 fn request_job(mut s: State, move job: Job) {
-    if s.busy {
-        say(mut s, "Still working on the last action", true)
-        return
-    }
     let harmless = match job {
         .Act { verb, .. } => verb == "start",
         .Project { verb, .. } | .Group { verb, .. } => verb == "start",
         .Remove { .. } | .Prune | .Volume { .. } | .Image { .. } => false,
-        .Open { .. } => true,
+        .Open { .. } | .Copy { .. } => true,
     }
-    if harmless {
-        begin(mut s, move job)
+    take_job(mut s, move job, !harmless)
+}
+
+/// Begins `job`, or asks about it first, unless the last one is still running.
+fn take_job(mut s: State, move job: Job, ask: bool) {
+    if s.busy {
+        say(mut s, "Still working on the last action", true)
         return
     }
-    s.ask = .Some(job)
+    if ask { s.ask = .Some(job) } else { begin(mut s, move job) }
 }
 
 fn act_on_selected(mut s: State, verb: str) {
@@ -1237,6 +1251,32 @@ pub fn opened_text(ports: Vec<u64>) -> str {
     "$text (also published: ${std.text.join(others, ", ")})"
 }
 
+/// `lines` as clip.exe reads them: UTF-16, because it takes UTF-8 for the old Windows code page and
+/// garbles every letter outside it. No byte order mark, because clip.exe would paste that too; it
+/// knows UTF-16 by the zero bytes in each line's end. Windows ends lines with CR LF.
+pub fn clip_bytes(lines: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in lines {
+        for unit in std.utf16.utf8_to_utf16("$line\r\n") {
+            out.push((unit & 0xFF).to_u8())
+            out.push((unit >> 8).to_u8())
+        }
+    }
+    out
+}
+
+/// Copies every log line bdock has, not only those on the screen, as they are shown.
+fn copy_logs(mut s: State) {
+    let n = s.log_lines.len()
+    if n == 0 {
+        say(mut s, "There is no output to copy yet", true)
+        return
+    }
+    let what = if n == 1 { "1 line" } else { "$n lines" }
+    let job: Job = .Copy { bytes: clip_bytes(s.log_lines), copied: "Copied $what of ${s.log_name} to the Windows clipboard" }
+    request_job(mut s, move job)
+}
+
 /// Opens the selected container's lowest published port in the browser, if it runs and has one.
 fn open_selected(mut s: State) {
     if s.table.selected >= s.view.len() { return }
@@ -1271,16 +1311,40 @@ fn act_on_project(mut s: State, restart: bool) {
     request_job(mut s, move job)
 }
 
+/// Starts what is stopped in the selected container's project, and leaves what is up alone. In a
+/// project that is partly up it asks first, because that also runs a finished one-off again.
+fn start_rest(mut s: State) {
+    if s.table.selected >= s.view.len() { return }
+    let c = s.view[s.table.selected]
+    if c.project.is_empty() {
+        say(mut s, "${c.name} is not part of a Compose project", true)
+        return
+    }
+    let up = false
+    let down = false
+    for other in s.items {
+        if other.project == c.project { if other.can_stop() { up = true } else { down = true } }
+    }
+    if !down {
+        say(mut s, "All of ${c.project} is already up", false)
+        return
+    }
+    let job = project_job(s.items, "start", c.project)
+    take_job(mut s, move job, up)
+}
+
 /// The job that does `verb` to all of `project`: through Compose when Compose can see at least one of
 /// its containers, or else container by container, in list order. A stop takes only the ones that
-/// can stop; start, restart and down take them all.
+/// can stop, and a start only the others; restart and down take them all.
 fn project_job(items: Vec<bdock.docker.Container>, verb: str, project: str) -> Job {
     let seen = false
     for c in items { if c.project == project && c.compose { seen = true } }
     if seen { return .Project { verb: verb.clone(), name: project.clone() } }
     let ids: Vec<str> = []
     for c in items {
-        if c.project == project && (verb != "stop" || c.can_stop()) { ids.push(c.id.clone()) }
+        if c.project != project { continue }
+        let wanted = match verb { "stop" => c.can_stop(), "start" => !c.can_stop(), _ => true }
+        if wanted { ids.push(c.id.clone()) }
     }
     .Group { verb: verb.clone(), name: project.clone(), ids }
 }
@@ -1352,7 +1416,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             return .Redraw
         }
         if s.lost {
-            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'R') || is_key(ev, 'D') || is_key(ev, 'x')
+            if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'A') || is_key(ev, 'R') || is_key(ev, 'D') || is_key(ev, 'x')
                 || is_key(ev, 'o') || is_key(ev, 'i') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
                 say(mut s, if filtered(s) {
                     "That container is gone from this list. Press Up or Down to choose another"
@@ -1383,6 +1447,10 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if is_key(ev, 'S') || is_key(ev, 'R') {
             act_on_project(mut s, is_key(ev, 'R'))
+            return .Redraw
+        }
+        if is_key(ev, 'A') {
+            start_rest(mut s)
             return .Redraw
         }
         if is_key(ev, 'D') {
@@ -1497,6 +1565,10 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         s.find_text = ""
         return .Redraw
     }
+    if is_key(ev, 'c') {
+        copy_logs(mut s)
+        return .Redraw
+    }
     if !s.find.is_empty() && (is_key(ev, 'n') || is_key(ev, 'N')) {
         let older = is_key(ev, 'n')
         let hit: Option<u64> = .None
@@ -1564,6 +1636,25 @@ fn open_page(url: str, opened: str) -> Msg needs { std.sys.Process } {
     .Done(opened.clone())
 }
 
+/// Gives `bytes` to Windows' own clip.exe, from WSL.
+fn copy_bytes(bytes: Vec<u8>, copied: str) -> Msg needs { std.sys.Process } {
+    let cmd = std.sys.command("clip.exe")
+    cmd.timeout_ns = COPY_PATIENCE_NS
+    let ended = try {
+        let child = std.sys.spawn_stdin(cmd)?
+        // When clip.exe stops reading early, its exit code below says so.
+        let _ = try child.write_all(bytes.view_of())
+        std.sys.PipeChild.close_exit(move child)?
+    } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound {
+            .Problem("Could not copy: clip.exe is missing. bdock can copy only to the Windows clipboard, from WSL")
+        } else {
+            .Problem("Could not copy: ${kind.message()}")
+        },
+    }
+    if ended is .Code(0) { .Done(copied.clone()) } else { .Problem("Could not copy: clip.exe failed") }
+}
+
 fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
     try {
         match job {
@@ -1585,6 +1676,7 @@ fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.C
             }
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
             .Open { url, opened } => open_page(url, opened),
+            .Copy { bytes, copied } => copy_bytes(bytes, copied),
             .Volume { name } => {
                 bdock.docker.remove_volume(sock, name)?
                 .Done("Removed volume $name")

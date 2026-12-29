@@ -1764,3 +1764,107 @@ test "the i details hint shows only where the others leave room" {
     wide.draw { mut v => draw(mut s, mut v) }
     assert wide.contains("i details") && wide.contains("/ find") && wide.contains("r restart") && wide.contains("q quit")
 }
+
+test "A starts the rest of a project that is partly up after a yes, whichever container is selected" {
+    for downs in 0..2 {
+        let s = shop("running")
+        for _ in 0..downs { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+        let _ = on_key(mut s, key('A'))
+        assert s.job is .None
+        let app = tui.TestApp.new<Msg>(100, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("Start the rest of shop?")
+        if s.ask is .Some(job) { assert question(job).1.contains("Finished ones, such as a one-off setup, run again") }
+        let _ = on_key(mut s, key('y'))
+        assert s.job is .Some(.Project { verb, name }) && verb == "start" && name == "shop"
+        assert s.note == "Starting all of shop..."
+    }
+}
+
+test "A starts a stopped project at once, and leaves one that is all up alone" {
+    let s = shop("exited")
+    let _ = on_key(mut s, key('A'))
+    assert s.ask is .None
+    assert s.job is .Some(.Project { verb, .. }) && verb == "start"
+    let up = State {}
+    let _ = update(mut up, .Listed([in_project("a1", "web", "shop"), box_of("c3", "solo", "exited")]))
+    let _ = on_key(mut up, key('A'))
+    assert up.ask is .None && up.job is .None
+    assert up.note == "All of shop is already up" && !up.note_bad
+}
+
+test "A does nothing without a project, on a lost selection, or during another action" {
+    let s = shop("running")
+    for _ in 0..2 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    let _ = on_key(mut s, key('A'))
+    assert s.ask is .None && s.job is .None && s.note == "solo is not part of a Compose project"
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    s.busy = true
+    let _ = on_key(mut s, key('A'))
+    assert s.ask is .None && s.job is .None && s.note == "Still working on the last action"
+    let _ = update(mut s, .Listed([in_project("b2", "db", "shop")]))
+    let _ = on_key(mut s, key('A'))
+    assert s.ask is .None && s.job is .None && s.note.contains("That container is gone")
+}
+
+test "A on a group Compose cannot see starts only its stopped containers" {
+    let web = in_project("a1", "web", "peron")
+    let db = in_project("b2", "db", "peron")
+    db.state = "exited"
+    let loop_ = in_project("c3", "loop", "peron")
+    loop_.state = "restarting"
+    let items: Vec<bdock.docker.Container> = [web, db, loop_]
+    for i in 0..items.len() { items[i].compose = false }
+    let s = State {}
+    let _ = update(mut s, .Listed(items))
+    let _ = on_key(mut s, key('A'))
+    let app = tui.TestApp.new<Msg>(100, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Start the rest of peron?") && app.contains("in this group")
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Group { verb, ids, .. }) && verb == "start" && ids.len() == 1 && ids[0] == "b2"
+}
+
+test "c copies every log line at once, not only those on the screen" {
+    let lines: Vec<str> = []
+    for i in 0..60 { lines.push("line $i") }
+    let s = log_screen(lines)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("c copy") && app.contains("q quit") && !app.contains("line 0 ")
+    let _ = on_key(mut s, key('c'))
+    assert s.ask is .None && s.note == "Copying..."
+    assert s.job is .Some(.Copy { bytes, copied }) && bytes == clip_bytes(s.log_lines)
+        && copied == "Copied 60 lines of ${s.log_name} to the Windows clipboard"
+    // It is quick and changes nothing, so q does not wait for it.
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "c copies during a log search too, and is text while typing one" {
+    let s = log_screen(["one"])
+    let _ = on_key(mut s, key('/'))
+    let _ = on_key(mut s, key('c'))
+    assert s.job is .None && s.find_text == "c"
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    s.find = "one"
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("c copy") && app.contains("esc end search") && app.contains("q quit")
+    let _ = on_key(mut s, key('c'))
+    assert s.job is .Some(.Copy { copied, .. }) && copied.contains("Copied 1 line of")
+}
+
+test "c without output says so, and does nothing on the list" {
+    let s = log_screen([])
+    let _ = on_key(mut s, key('c'))
+    assert s.job is .None && s.note_bad && s.note.contains("no output to copy")
+    let list = two()
+    let _ = on_key(mut list, key('c'))
+    assert list.job is .None && list.note == ""
+}
+
+test "clip.exe gets UTF-16 with Windows line ends and no byte order mark" {
+    // "ş" is one unit, and the emoji is a pair of them.
+    let want: Vec<u8> = [0x61, 0x00, 0x5F, 0x01, 0x0D, 0x00, 0x0A, 0x00, 0x3D, 0xD8, 0x00, 0xDE, 0x0D, 0x00, 0x0A, 0x00]
+    assert clip_bytes(["aş", "😀"]) == want
+}
