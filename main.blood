@@ -19,6 +19,8 @@ pub enum Job {
     /// Like `Act`, for every container of a Compose project.
     Project { verb: str, name: str }
     Prune
+    /// Opens `url` in the Windows browser. `opened` is the note once it is open.
+    Open { url: str, opened: str }
 }
 
 /// A container to open a shell in. Like `Job`, it names its container, so a changing list cannot
@@ -307,19 +309,37 @@ fn draw_disk(s: State, mut v: tui.View<Msg>) {
 
 fn hint(key: str, label: str) -> tui.kit.KeyHint { tui.kit.KeyHint { key: key.clone(), label: label.clone() } }
 
+/// The columns `keys` take in tui.kit.key_hints: "key label", two apart.
+fn hints_width(keys: Vec<tui.kit.KeyHint>) -> u64 {
+    let w: u64 = 0
+    for k in keys { w += std.text.str_width(k.key) + 1 + std.text.str_width(k.label) }
+    if keys.len() > 1 { w += 2 * (keys.len() - 1) }
+    w
+}
+
+fn list_hints(s: State, web: bool) -> Vec<tui.kit.KeyHint> {
+    let keys: Vec<tui.kit.KeyHint> = [hint("s", "start/stop"), hint("r", "restart")]
+    if has_projects(s.items) { keys.push(hint("S/R", "project")) }
+    // A shell needs a running container and removing needs a stopped one, so one hint is enough.
+    let down = !s.lost && s.table.selected < s.items.len() && !s.items[s.table.selected].can_stop()
+    keys.push(if down { hint("del", "remove") } else { hint("x", "shell") })
+    if web { keys.push(hint("o", "web")) }
+    keys.push(hint("enter", "logs"))
+    keys.push(hint("d", "disk"))
+    keys.push(hint("q", "quit"))
+    keys
+}
+
 fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
     match s.screen {
         .List => {
-            let keys: Vec<tui.kit.KeyHint> = [hint("s", "start/stop"), hint("r", "restart")]
-            if has_projects(s.items) { keys.push(hint("S/R", "project")) }
-            // A shell needs a running container and removing needs a stopped one, so one hint is enough.
-            let down = !s.lost && s.table.selected < s.items.len() && !s.items[s.table.selected].can_stop()
-            keys.push(if down { hint("del", "remove") } else { hint("x", "shell") })
-            keys.push(hint("enter", "logs"))
-            keys.push(hint("d", "disk"))
-            keys.push(hint("q", "quit"))
-            keys
+            let web = !s.lost && s.table.selected < s.items.len() && s.items[s.table.selected].running()
+                && !web_ports(s.items[s.table.selected].ports).is_empty()
+            let keys = list_hints(s, web)
+            // The row has a column of padding on each side. Next to S/R project, o web does not fit in
+            // 80 columns; leave it out there rather than cut off q quit. The key still works.
+            if web && hints_width(keys) + 2 > s.cols { list_hints(s, false) } else { keys }
         }
         .Logs => if s.finding {
             [hint("enter", "find"), hint("esc", "cancel")]
@@ -371,6 +391,8 @@ fn question(job: Job) -> (str, str, str) {
                 ("Stop all of $who?", "Every container in this Compose project goes offline until you start it again, and work they have not saved yet may be lost.", "Stop")
             }
         }
+        // Never asked: opening a page is harmless.
+        .Open { url, .. } => ("Open $url?", "", "Open"),
         .Prune => (
             "Clean up Docker?",
             "Deletes untagged images that no container uses, and build cache. Containers, networks and volumes are kept. This cannot be undone.",
@@ -658,10 +680,11 @@ fn begin(mut s: State, move job: Job) {
         .Remove { name, .. } => "Removing $name...",
         .Project { verb, name } => doing_text(verb, "all of $name"),
         .Prune => "Cleaning up...",
+        .Open { url, .. } => "Opening $url...",
     }
     s.busy = true
     s.unfinished = match job {
-        .Act { .. } | .Remove { .. } => "",
+        .Act { .. } | .Remove { .. } | .Open { .. } => "",
         .Project { name, .. } => "working on all of $name",
         .Prune => "cleaning up",
     }
@@ -673,7 +696,7 @@ fn answer_yes(mut s: State) {
     if std.mem.take(mut s.ask) is .Some(job) { begin(mut s, move job) }
 }
 
-/// Starting is harmless, so it happens at once. Everything else asks first.
+/// Starting and opening a page are harmless, so they happen at once. Everything else asks first.
 fn request_job(mut s: State, move job: Job) {
     if s.busy {
         say(mut s, "Still working on the last action", true)
@@ -683,6 +706,7 @@ fn request_job(mut s: State, move job: Job) {
         .Act { verb, .. } => verb == "start",
         .Project { verb, .. } => verb == "start",
         .Remove { .. } | .Prune => false,
+        .Open { .. } => true,
     }
     if harmless {
         begin(mut s, move job)
@@ -707,6 +731,55 @@ fn remove_selected(mut s: State) {
         return
     }
     let job: Job = .Remove { id: c.id.clone(), name: c.name.clone() }
+    request_job(mut s, move job)
+}
+
+/// The published ports of a `Container.ports` text such as "8080->80, 443": only those before `->`,
+/// which the host can reach, from lowest to highest and each once.
+pub fn web_ports(ports: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in ports.split(",") {
+        let item = part.trim()
+        let arrow = (try std.text.find_from(item, "->", 0)).ok()
+        let .Some(at) = arrow else { continue }
+        let n = std.num.parse_u64(item[0..at]) catch { _ => continue }
+        if n == 0 || out.contains(n) { continue }
+        let i: u64 = 0
+        while i < out.len() && out[i] < n { i += 1 }
+        let _ = try out.insert(i, n)
+    }
+    out
+}
+
+/// The address bdock opens for `port`.
+pub fn web_url(port: u64) -> str { "http://localhost:$port" }
+
+/// The command that asks Windows, from WSL, to open `url` in the default browser.
+pub fn open_argv(url: str) -> Vec<str> { ["explorer.exe", url.clone()] }
+
+/// The note once the lowest of `ports` is open, naming the others. `ports` must not be empty.
+pub fn opened_text(ports: Vec<u64>) -> str {
+    let text = "Opened ${web_url(ports[0])} in your browser"
+    if ports.len() < 2 { return text }
+    let others: Vec<str> = []
+    for i in 1..ports.len() { others.push("${ports[i]}") }
+    "$text (also published: ${std.text.join(others, ", ")})"
+}
+
+/// Opens the selected container's lowest published port in the browser, if it runs and has one.
+fn open_selected(mut s: State) {
+    if s.table.selected >= s.items.len() { return }
+    let c = s.items[s.table.selected]
+    if !c.running() {
+        say(mut s, "${c.name} is not running. Press s to start it", true)
+        return
+    }
+    let ports = web_ports(c.ports)
+    if ports.is_empty() {
+        say(mut s, "${c.name} publishes no port to open", true)
+        return
+    }
+    let job: Job = .Open { url: web_url(ports[0]), opened: opened_text(ports) }
     request_job(mut s, move job)
 }
 
@@ -754,7 +827,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     if s.screen is .List {
         if s.lost {
             if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'R') || is_key(ev, 'x')
-                || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
+                || is_key(ev, 'o') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
                 say(mut s, "That container is gone. Press Up or Down to choose another", true)
                 return .Redraw
             }
@@ -792,6 +865,10 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             s.shell = .Some(Shell { id: c.id.clone(), name: c.name.clone() })
             // Close the screen; run_screens opens the shell and then the screen again.
             return .Quit
+        }
+        if is_key(ev, 'o') {
+            open_selected(mut s)
+            return .Redraw
         }
         if is_key(ev, 'd') {
             s.disk = .None
@@ -893,6 +970,22 @@ fn measure(sock: str) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } 
     try { .Measured(bdock.docker.disk(sock)?) } catch { bdock.docker.Failed { message } => .Unmeasured(message) }
 }
 
+/// Asks Windows to open `url`. explorer.exe exits with 1 even when it opened the page, so only
+/// failing to run it counts. Its output is captured, so nothing reaches the screen.
+fn open_page(url: str, opened: str) -> Msg needs { std.sys.Process } {
+    let argv = open_argv(url)
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let _ = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound {
+            .Problem("Could not open a browser: explorer.exe is missing. Open $url yourself")
+        } else {
+            .Problem("Could not open a browser: ${kind.message()}")
+        },
+    }
+    .Done(opened.clone())
+}
+
 fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
     try {
         match job {
@@ -909,6 +1002,7 @@ fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.C
                 .Done("All of $name: $verb finished")
             }
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
+            .Open { url, opened } => open_page(url, opened),
         }
     } catch { bdock.docker.Failed { message } => .Problem(message) }
 }

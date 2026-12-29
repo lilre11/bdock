@@ -769,3 +769,96 @@ test "an empty BDOCK_SOCKET falls back to the default socket" {
     assert socket_from("") == "/var/run/docker.sock"
     assert socket_from("/tmp/x.sock") == "/tmp/x.sock"
 }
+
+test "web ports are the published ones, lowest first and each once" {
+    let none: Vec<u64> = []
+    assert web_ports("8080->80") == [8080u64]
+    assert web_ports("9229->9229, 3000->3000, 5432") == [3000u64, 9229]
+    assert web_ports("") == none
+    assert web_ports("80, 443") == none
+    assert web_ports("3000->3000, 3000->3001, 0->80, x->80") == [3000u64]
+}
+
+test "the opened note names the other published ports" {
+    assert opened_text([3000u64]) == "Opened http://localhost:3000 in your browser"
+    assert opened_text([3000u64, 9229, 54321]) == "Opened http://localhost:3000 in your browser (also published: 9229, 54321)"
+}
+
+test "the browser is opened through explorer.exe" {
+    let argv = open_argv("http://localhost:8080")
+    assert argv.len() == 2
+    assert argv[0] == "explorer.exe"
+    assert argv[1] == "http://localhost:8080"
+}
+
+test "o opens a running container's published port at once" {
+    let s = two()
+    let action = on_key(mut s, key('o'))
+    assert !(action is .Quit)
+    assert s.ask is .None
+    assert s.job is .Some(.Open { url, opened }) && url == "http://localhost:8080"
+        && opened == "Opened http://localhost:8080 in your browser"
+    assert s.busy
+    assert s.unfinished.is_empty()
+    assert s.note == "Opening http://localhost:8080..."
+    assert on_key(mut s, key('o')) is .Redraw
+    assert s.note == "Still working on the last action"
+    let _ = update(mut s, .Done("Opened http://localhost:8080 in your browser"))
+    assert !s.busy && !s.note_bad
+}
+
+test "o says why it cannot open a stopped container, one without ports or a lost one" {
+    let s = two()
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key('o'))
+    assert s.job is .None && s.ask is .None
+    assert s.note == "db is not running. Press s to start it" && s.note_bad
+    let inner = box_of("c3", "api", "running")
+    inner.ports = "80"
+    let t = State {}
+    let _ = update(mut t, .Listed([inner]))
+    let _ = on_key(mut t, key('o'))
+    assert t.job is .None
+    assert t.note == "api publishes no port to open" && t.note_bad
+    let u = two()
+    let _ = update(mut u, .Listed([box_of("b2", "db", "exited")]))
+    assert u.lost
+    let _ = on_key(mut u, key('o'))
+    assert u.job is .None
+    assert u.note.contains("That container is gone")
+}
+
+test "o does nothing in a dialog or on the log screen" {
+    let s = two()
+    let _ = on_key(mut s, key('s'))
+    let _ = on_key(mut s, key('o'))
+    assert s.job is .None
+    assert s.ask is .Some(.Act { verb, .. }) && verb == "stop"
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.screen is .Logs
+    let _ = on_key(mut s, key('o'))
+    assert s.job is .None && !s.busy
+}
+
+test "the o web hint shows for a published port and keeps q quit in 80 columns" {
+    let s = two()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("o web") && app.contains("q quit")
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.contains("o web")
+    // Next to S/R project there is no room for o web in 80 columns, so q quit stays whole.
+    let p = shop("running")
+    let _ = on_key(mut p, key(terminal.KEY_DOWN))
+    assert p.items[p.table.selected].name == "web"
+    app.draw { mut v => draw(mut p, mut v) }
+    assert app.contains("S/R project") && app.contains("x shell") && app.contains("q quit")
+    assert !app.contains("o web")
+    let wide = tui.TestApp.new<Msg>(100, 24)
+    wide.draw { mut v => draw(mut p, mut v) }
+    assert wide.contains("S/R project") && wide.contains("o web") && wide.contains("q quit")
+    let _ = on_key(mut p, key('o'))
+    assert p.job is .Some(.Open { url, .. }) && url == "http://localhost:8080"
+}

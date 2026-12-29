@@ -58,6 +58,7 @@ A status is green while its container runs, and red when its health check is fai
 | `R` | Restart its whole Compose project, after asking |
 | Del | Remove it for good, after asking. It has to be stopped, and its volumes are kept |
 | `x` | Open a shell in it: bash if it has one, otherwise sh. Type exit to come back |
+| `o` | Open its published port in your Windows browser, at http://localhost. With more than one, the lowest |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
 | `d` | Show disk use. Then `p` cleans up, after asking |
@@ -67,7 +68,8 @@ The shell and the project keys run the `docker` command, which `setup.sh` instal
 as bdock. If the shell could not open, the note at the bottom says so with docker's exit code. The
 project keys also need Docker Compose, which it installs too. They work without the
 compose file and follow its start order. As with `docker compose`, starting or restarting a project
-also runs its finished one-off containers again.
+also runs its finished one-off containers again. `o` asks Windows to open the page, so it
+needs WSL; elsewhere the note shows the address to open yourself.
 
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
