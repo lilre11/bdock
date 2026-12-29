@@ -37,7 +37,7 @@ from the [latest release](https://github.com/lilre11/bdock/releases/latest) and 
 
 Type `bdock` to open the app, or `bdock ls` to print the containers and exit. `bdock ls` writes one
 line per container with tab-separated fields: name, image, status, ports and Compose project (empty
-when there is none).
+when there is none). `bdock --version` prints the version, and running `setup.sh` again updates it.
 
 Containers that `docker compose` started are grouped by project, A to Z, with the project's name in
 the PROJECT column; the rest come last. Within each group they are sorted by name, so a recreated
@@ -49,7 +49,10 @@ While containers are running, the CPU and MEM columns show how busy each one is,
 list. CPU is like `docker stats`: 100% is one full core, so a container using two cores shows 200%.
 MEM is the memory it uses, without the file cache the kernel can free at any time.
 
-A status is green while its container runs, and red when its health check is failing.
+A status is green while its container runs, and red when its health check is failing. Press `i` to
+see why: the details show the last health check's output, the exit code, whether it ran out of memory,
+Docker's own error, the restart policy, mounts and networks. They leave out environment variables and
+commands, which often hold passwords.
 
 | Key | What it does |
 | --- | --- |
@@ -61,12 +64,14 @@ A status is green while its container runs, and red when its health check is fai
 | `D` | Remove its whole Compose project for good, after asking: its containers and the networks Compose made. All of it has to be stopped, and volumes and images are kept |
 | Del | Remove it for good, after asking. It has to be stopped, and its volumes are kept |
 | `x` | Open a shell in it: bash if it has one, otherwise sh. Type exit to come back |
-| `o` | Open its published port in your Windows browser, at http://localhost. With more than one, the lowest |
+| `o` | Open its published port in your Windows browser, at http://localhost. With more than one, the lowest. UDP ports don't count |
+| `i` | Show its details, such as why it stopped or is unhealthy |
 | `/` | Find containers by name, image or project. The list narrows as you type; Enter keeps it that way and Esc shows all again |
 | `f` | Show only running containers, then only stopped ones, then all |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
 | `d` | Show disk use, and the volumes no container uses; `i` shows such images instead and `v` the volumes again. Then `p` cleans up and Del removes the chosen volume or image, each after asking |
+| `?` | Show the keys of the current screen |
 | Esc, `q` | Go back, quit |
 
 The shell and the project keys run the `docker` command, which `setup.sh` installs, on the same socket

@@ -304,3 +304,43 @@ test "acting on each container reports the first failure and how many more" {
     assert failures_text("cannot stop container: p1: boom", 1) == "cannot stop container: p1: boom"
     assert failures_text("cannot stop container: p1: boom", 3) == "cannot stop container: p1: boom (and 2 more)"
 }
+
+test "names the protocol of a published port unless it is TCP" {
+    let json = """
+        [{"Id":"a","Names":["/dns"],"Ports":[{"PrivatePort":53,"PublicPort":53,"Type":"udp"},{"PrivatePort":53,"PublicPort":53,"Type":"tcp"},{"PrivatePort":853,"Type":"udp"}]}]
+        """
+    let cs = parse_containers(b(json).view_of())?
+    assert cs[0].ports == "53->53/udp, 53->53, 853/udp"
+}
+
+test "reads why a container failed" {
+    let d = parse_details(b("""
+        {"RestartCount":4,"State":{"Status":"restarting","ExitCode":137,"OOMKilled":true,"Error":"","Health":{"Status":"unhealthy","FailingStreak":3,"Log":[{"ExitCode":0,"Output":"old"},{"ExitCode":-1,"Output":"Health check exceeded timeout (1s)"}]}},"Config":{"Image":"node:20","Env":["DB_PASSWORD=hunter2"],"Cmd":["serve","--key=hunter2"]},"HostConfig":{"RestartPolicy":{"Name":"on-failure","MaximumRetryCount":5}},"Mounts":[{"Type":"volume","Name":"pgdata","Source":"/var/lib/docker/volumes/pgdata/_data","Destination":"/data","RW":true},{"Type":"bind","Source":"/home/u/conf","Destination":"/conf","RW":false},{"Type":"tmpfs","Source":"","Destination":"/tmp","RW":true}],"NetworkSettings":{"Networks":{"shop_default":{"IPAddress":"172.19.0.3"},"other":{"IPAddress":""}}}}
+        """).view_of())?
+    assert d.state == "restarting" && d.exit_code == 137 && d.out_of_memory
+    assert d.policy == "on failure, at most 5 times" && d.restarts == 4
+    assert d.image == "node:20"
+    let mounts: Vec<str> = ["pgdata -> /data", "/home/u/conf -> /conf (read-only)", "tmpfs -> /tmp"]
+    assert d.mounts == mounts
+    let networks: Vec<str> = ["shop_default 172.19.0.3", "other"]
+    assert d.networks == networks
+    let .Some(h) = d.health else { fail Failed { message: "no health" } }
+    assert h.status == "unhealthy" && h.streak == 3
+    // The latest check is the last one.
+    assert h.last is .Some(c) && c.code == -1 && c.output.contains("exceeded timeout")
+}
+
+test "missing or odd details do not crash" {
+    let nulls = """
+        {"State":null,"Config":null,"HostConfig":{},"Mounts":null,"NetworkSettings":{"Networks":null}}
+        """
+    for json in ["{}", "[]", nulls] {
+        let d = parse_details(b(json).view_of())?
+        assert d.state == "" && d.policy == "never" && d.health is .None
+        assert d.mounts.is_empty() && d.networks.is_empty()
+    }
+    let d = parse_details(b("""
+        {"State":{"Health":{"Status":"starting","FailingStreak":0,"Log":[]}}}
+        """).view_of())?
+    assert d.health is .Some(h) && h.status == "starting" && h.last is .None
+}
