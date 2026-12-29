@@ -14,6 +14,8 @@ const COPY_PATIENCE_NS: u64 = 10_000_000_000
 pub enum Watch {
     List
     Logs { id: str }
+    /// The logs of every container of a Compose project together.
+    ProjectLogs { project: str }
     Details { id: str }
     /// Nothing to refresh: `measurer` measures disk use once per request, because it is slow.
     Disk
@@ -50,6 +52,7 @@ pub struct Shell {
 pub enum Msg {
     Listed { items: Vec<bdock.docker.Container> }
     Logged { id: str, lines: Vec<str> }
+    ProjectLogged { project: str, logs: bdock.docker.ProjectLogs }
     Detailed { id: str, details: bdock.docker.Details }
     Measured { disk: bdock.docker.Disk }
     Loaded { loads: Vec<Load> }
@@ -118,7 +121,14 @@ pub struct State {
     pub unfinished: str = ""
     /// `q` was just pressed during such a job; a second one quits.
     pub quit_asked: bool = false
+    /// The container on the log screen, or "" when it shows a whole project.
     pub log_id: str = ""
+    /// The project on the log screen, or "" when it shows one container.
+    pub log_project: str = ""
+    /// For a project, what tells each of `log_lines` apart: its time and container.
+    pub log_keys: Vec<str> = []
+    /// The project's containers whose logs could not be read, split by commas.
+    pub log_missed: str = ""
     pub log_name: str = ""
     pub log_lines: Vec<str> = []
     /// Lines scrolled up from the end; 0 follows new output.
@@ -279,6 +289,16 @@ pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
         if same { return new.len() - kept }
     }
     new.len()
+}
+
+/// Where line `at` of the project log `old` is in `new`, or the first line after it that is still
+/// there. Unlike in one container's log, a line can arrive between two older ones, when one container
+/// was read just before the other wrote.
+pub fn moved_to(old: Vec<str>, new: Vec<str>, at: u64) -> u64 {
+    for i in at..old.len() {
+        for k in 0..new.len() { if new[k] == old[i] { return k } }
+    }
+    0
 }
 
 /// `line` without its first `cols` columns.
@@ -489,7 +509,7 @@ pub fn help_lines(screen: Screen, cols: u64) -> Vec<Line> {
     let keys: Vec<(str, str)> = match screen {
         .List => [
             ("Up, Down", "Choose a container"),
-            ("Enter", "Follow its logs"),
+            ("Enter, L", "Follow its logs, or those of its whole project together"),
             ("i", "Show its details, such as why it stopped or is unhealthy"),
             ("s", "Start it, or stop it after asking"),
             ("r", "Restart it, after asking"),
@@ -700,7 +720,11 @@ fn title(s: State) -> str {
             if !s.list_find.is_empty() { what.push("with ${s.list_find}") }
             "$text  (showing ${s.view.len()}: ${std.text.join(what, ", ")})"
         }
-        .Logs => if s.log_up == 0 { "Logs  ${s.log_name}  (following)" } else { "Logs  ${s.log_name}  (paused)" },
+        .Logs => {
+            let doing = if s.log_up == 0 { "following" } else { "paused" }
+            let missed = if s.log_missed.is_empty() { "" } else { ", could not read ${s.log_missed}" }
+            "Logs  ${s.log_name}  ($doing$missed)"
+        }
         .Disk => "Disk use",
         .Details => "Details  ${s.detail_name}",
     }
@@ -911,6 +935,54 @@ fn set_filter(mut s: State, show: Show, move text: str) {
     }
 }
 
+/// What the log screen follows.
+fn log_watch(s: State) -> Watch {
+    if s.log_project.is_empty() { .Logs(s.log_id.clone()) } else { .ProjectLogs(s.log_project.clone()) }
+}
+
+/// Opens the log screen on container `id`, or on all of `project` when that is not "".
+fn open_logs(mut s: State, id: str, project: str, name: str) {
+    s.log_id = id.clone()
+    s.log_project = project.clone()
+    s.log_name = one_line(name)
+    s.log_lines = []
+    s.log_keys = []
+    s.log_missed = ""
+    s.log_up = 0
+    s.log_left = 0
+    s.find = ""
+    let watch = log_watch(s)
+    go(mut s, .Logs, move watch)
+}
+
+/// Puts new project logs on the screen, each line behind its container's name.
+fn show_project_logs(mut s: State, logs: bdock.docker.ProjectLogs) {
+    let wide: u64 = 0
+    for l in logs.lines { wide = std.num.max(wide, std.text.str_width(one_line(l.name))) }
+    let fresh: Vec<str> = []
+    let keys: Vec<str> = []
+    for l in logs.lines {
+        let name = one_line(l.name)
+        while std.text.str_width(name) < wide { name = "$name " }
+        fresh.push("$name | ${terminal.sanitize(l.text)}")
+        // Two lines of one container can have the same time.
+        let id = "${l.at} ${l.name}"
+        if !keys.is_empty() && keys[keys.len() - 1].starts_with(id) { id = "${keys[keys.len() - 1]}+" }
+        keys.push(id)
+    }
+    // Hold the view and the search on their lines, wherever new ones arrive.
+    if s.log_up > 0 && s.log_up < s.log_keys.len() && !keys.is_empty() {
+        let last = moved_to(s.log_keys, keys, s.log_keys.len() - 1 - s.log_up)
+        let most = if keys.len() > s.rows { keys.len() - s.rows } else { 0 }
+        s.log_up = std.num.min(keys.len() - 1 - last, most)
+    }
+    if !s.find.is_empty() { s.find_at = moved_to(s.log_keys, keys, s.find_at) }
+    s.log_lines = fresh
+    s.log_keys = keys
+    s.log_missed = one_line(std.text.join(logs.missed, ", "))
+    s.log_left = std.num.min(s.log_left, most_left(s))
+}
+
 pub fn update(mut s: State, move msg: Msg) -> tui.Action {
     match move msg {
         .Listed(items) => {
@@ -936,6 +1008,10 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
                 s.log_lines = fresh
                 s.log_left = std.num.min(s.log_left, most_left(s))
             }
+            if s.screen != .Disk { s.offline = "" }
+        }
+        .ProjectLogged { project, logs } => {
+            if !s.log_project.is_empty() && project == s.log_project { show_project_logs(mut s, logs) }
             if s.screen != .Disk { s.offline = "" }
         }
         .Detailed { id, details } => {
@@ -978,7 +1054,7 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             // Show the effect at once instead of on the next timer.
             s.watch = .Some(match s.screen {
                 .List => .List,
-                .Logs => .Logs(s.log_id.clone()),
+                .Logs => log_watch(s),
                 .Disk => .Disk,
                 .Details => .Details(s.detail_id.clone()),
             })
@@ -1349,6 +1425,17 @@ fn project_job(items: Vec<bdock.docker.Container>, verb: str, project: str) -> J
     .Group { verb: verb.clone(), name: project.clone(), ids }
 }
 
+/// Follows the logs of the selected container's whole Compose project.
+fn open_project_logs(mut s: State) {
+    if s.table.selected >= s.view.len() { return }
+    let c = s.view[s.table.selected].clone()
+    if c.project.is_empty() {
+        say(mut s, "${c.name} is not part of a Compose project. Press Enter for its own logs", true)
+        return
+    }
+    open_logs(mut s, "", c.project, "all of ${c.project}")
+}
+
 /// Asks to remove the selected container's whole Compose project, which has to be stopped first:
 /// `docker compose down` would stop a running one too, and that should take its own step.
 fn remove_project(mut s: State) {
@@ -1417,7 +1504,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if s.lost {
             if is_key(ev, 's') || is_key(ev, 'r') || is_key(ev, 'S') || is_key(ev, 'A') || is_key(ev, 'R') || is_key(ev, 'D') || is_key(ev, 'x')
-                || is_key(ev, 'o') || is_key(ev, 'i') || is_key(ev, 'l') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
+                || is_key(ev, 'o') || is_key(ev, 'i') || is_key(ev, 'l') || is_key(ev, 'L') || is_key(ev, terminal.KEY_ENTER) || is_key(ev, terminal.KEY_DELETE) {
                 say(mut s, if filtered(s) {
                     "That container is gone from this list. Press Up or Down to choose another"
                 } else {
@@ -1491,15 +1578,12 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             return .Redraw
         }
         if (is_key(ev, terminal.KEY_ENTER) || is_key(ev, 'l')) && s.table.selected < s.view.len() {
-            let c = s.view[s.table.selected]
-            let id = c.id.clone()
-            s.log_name = terminal.sanitize(c.name)
-            s.log_id = id.clone()
-            s.log_lines = []
-            s.log_up = 0
-            s.log_left = 0
-            s.find = ""
-            go(mut s, .Logs, .Logs(id))
+            let c = s.view[s.table.selected].clone()
+            open_logs(mut s, c.id, "", c.name)
+            return .Redraw
+        }
+        if is_key(ev, 'L') {
+            open_project_logs(mut s)
             return .Redraw
         }
         if is_key(ev, 'f') {
@@ -1610,6 +1694,9 @@ fn look(sock: str, w: Watch) -> Option<Msg> needs { std.sys.Unix, std.sys.Net, s
         match w {
             .List => .Some(.Listed(bdock.docker.containers(sock)?)),
             .Logs(id) => .Some(.Logged { id: id.clone(), lines: bdock.docker.logs(sock, id, LOG_LINES)? }),
+            .ProjectLogs(project) => .Some(.ProjectLogged {
+                project: project.clone(), logs: bdock.docker.project_logs(sock, project, LOG_LINES)?,
+            }),
             .Details(id) => .Some(.Detailed { id: id.clone(), details: bdock.docker.details(sock, id)? }),
             .Disk => .None,
         }
@@ -1841,6 +1928,16 @@ fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock,
     }
 }
 
+/// `bdock doctor`: checks what bdock needs, and says how to fix what is wrong. Exits with 1 when
+/// something keeps bdock from working.
+fn print_doctor(sock: str) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let facts = bdock.doctor.gather(sock)
+    let checks = bdock.doctor.examine(facts)
+    let _ = try std.sys.Stdio.write_out(terminal.sanitize(bdock.doctor.report("bdock $VERSION", facts, checks)))
+    if bdock.doctor.broken(checks) { 1 } else { 0 }
+}
+
 fn run_app(sock: str) -> u8
     needs {
         std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals,
@@ -1947,11 +2044,12 @@ pub fn main() -> u8 {
         let sock = socket_from(std.sys.Env.var("BDOCK_SOCKET") ?? "")
         if args.is_empty() { return run_app(sock) }
         if args.len() == 1 && args[0] == "ls" { return print_list(sock) }
+        if args.len() == 1 && args[0] == "doctor" { return print_doctor(sock) }
         if args.len() == 1 && args[0] == "--version" {
             let _ = try std.sys.Stdio.write_out("bdock $VERSION\n")
             return 0
         }
-        std.sys.Stdio.eprintln("usage: bdock              open the app\n       bdock ls           print the containers\n       bdock --version    print the version")
+        std.sys.Stdio.eprintln("usage: bdock              open the app\n       bdock ls           print the containers\n       bdock doctor       find out why Docker or bdock does not work\n       bdock --version    print the version")
         2
     }
 }

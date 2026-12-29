@@ -1,0 +1,198 @@
+/// `bdock doctor`: finds out why Docker or bdock does not work here. It only looks.
+namespace bdock.doctor
+
+/// How long one command may take, so that a stuck one does not hold up the report.
+const PATIENCE_NS: u64 = 10_000_000_000
+
+/// What is true of this computer. `examine` decides what it means.
+pub struct Facts {
+    /// "Ubuntu 24.04.1 LTS", or "" when unknown.
+    pub system: str
+    pub wsl: bool
+    pub systemd: bool
+    pub sock: str
+    /// Why the socket cannot be opened, or `.None` when it can.
+    pub shut: Option<std.sys.IoKind>
+    /// What Docker says about itself, once the socket is open.
+    pub engine: Option<bdock.docker.Engine>
+    /// Why it said nothing.
+    pub engine_error: str
+    /// Docker Engine is installed, whether it runs or not.
+    pub installed: bool
+    /// The user is in the `docker` group, even if this login started before that.
+    pub member: bool
+    /// Where the `docker` command really is, or "".
+    pub command: str
+    /// The version of Docker Compose, or "".
+    pub compose: str
+}
+
+/// `Warn` is for what bdock can do without, and `Bad` for what it cannot.
+@derive(Copy, Eq)
+pub enum Mark { Fine, Warn, Bad }
+
+pub struct Check {
+    pub mark: Mark
+    pub what: str
+    pub text: str
+    /// What to do about it, or "". It can take several lines.
+    pub fix: str
+}
+
+fn fine(what: str, text: str) -> Check { Check { mark: .Fine, what: what.clone(), text: text.clone(), fix: "" } }
+
+fn warn(what: str, text: str, fix: str) -> Check {
+    Check { mark: .Warn, what: what.clone(), text: text.clone(), fix: fix.clone() }
+}
+
+fn bad(what: str, text: str, fix: str) -> Check {
+    Check { mark: .Bad, what: what.clone(), text: text.clone(), fix: fix.clone() }
+}
+
+/// A `docker` command that is a Windows file: Docker Desktop's, which Ubuntu finds through the
+/// Windows PATH but which does not work here.
+fn on_windows(command: str) -> bool { command.starts_with("/mnt/") && !command.starts_with("/mnt/wsl/") }
+
+fn check_docker(f: Facts) -> Check {
+    let what = "Docker"
+    // The default socket is the Docker service's. Any other is the user's own business.
+    let own = f.sock != bdock.docker.SOCKET
+    if f.shut is .Some(kind) {
+        match kind {
+            .NotFound => {
+                if own { return bad(what, "there is no ${f.sock}, which BDOCK_SOCKET names", "Correct BDOCK_SOCKET, or unset it to use ${bdock.docker.SOCKET}") }
+                if !f.installed { return bad(what, "Docker Engine is not installed", "Run setup.sh from https://github.com/lilre11/bdock") }
+                if f.wsl && !f.systemd { return bad(what, "not running, because systemd is off", "Turn systemd on, as above") }
+                return bad(what, "not running", "sudo systemctl enable --now docker")
+            }
+            .Denied | .NotPermitted => {
+                if own { return bad(what, "you have no permission to use ${f.sock}", "See who does: ls -l ${f.sock}") }
+                let again = if f.wsl { "Run 'wsl --shutdown' in PowerShell, which also stops your containers, and open Ubuntu again" } else { "Log out and in again" }
+                if f.member { return bad(what, "you are in the docker group, but this login started before that", again) }
+                return bad(what, "you have no permission to use it", "sudo usermod -aG docker $$USER\n$again")
+            }
+            _ => {
+                if own { return bad(what, "nothing answers on ${f.sock}", "Start the Docker that BDOCK_SOCKET names") }
+                return bad(what, "nothing answers on ${f.sock}", "sudo systemctl restart docker\nIf that fails, see why: journalctl -u docker -n 50")
+            }
+        }
+    }
+    let .Some(e) = f.engine else {
+        // An engine older than bdock's API version says "client version 1.44 is too new".
+        if f.engine_error.contains("too new") { return bad(what, f.engine_error, "Update Docker Engine to version 25 or newer") }
+        return bad(what, f.engine_error, if own { "" } else { "sudo systemctl restart docker" })
+    }
+    fine(what, "Engine ${e.version} answers on ${f.sock}")
+}
+
+/// What `facts` mean, in the order to fix them.
+pub fn examine(f: Facts) -> Vec<Check> {
+    let out: Vec<Check> = []
+    if f.wsl {
+        if f.systemd {
+            out.push(fine("systemd", "on"))
+        } else {
+            let fix = "Add these lines to /etc/wsl.conf, then run 'wsl --shutdown' in PowerShell:\n[boot]\nsystemd=true"
+            // Without it nothing starts Docker, but a Docker that answers anyway is good enough.
+            out.push(if f.engine is .Some(_) { warn("systemd", "off", fix) } else { bad("systemd", "off", fix) })
+        }
+    }
+    out.push(check_docker(f))
+    if f.wsl {
+        let answers = f.engine is .Some(e) && e.platform.contains("Docker Desktop")
+        if answers || f.command.starts_with("/mnt/wsl/docker-desktop") {
+            let text = if answers { "it answers instead of Ubuntu's own Docker" } else { "it has replaced Ubuntu's docker command" }
+            out.push(warn("Docker Desktop", text, "Turn off this Ubuntu in Docker Desktop: Settings > Resources > WSL integration"))
+        } else {
+            out.push(fine("Docker Desktop", "not in the way"))
+        }
+    }
+    if f.command.is_empty() || on_windows(f.command) {
+        out.push(warn("docker command", "missing. The shell and the project keys need it", "sudo apt install docker.io docker-compose-v2"))
+        return out
+    }
+    out.push(fine("docker command", f.command))
+    out.push(if f.compose.is_empty() {
+        warn("Docker Compose", "missing. The project keys S, A, R and D need it", "sudo apt install docker-compose-v2")
+    } else {
+        fine("Docker Compose", f.compose)
+    })
+    out
+}
+
+/// Whether something keeps bdock from working.
+pub fn broken(checks: Vec<Check>) -> bool {
+    for c in checks { if c.mark is .Bad { return true } }
+    false
+}
+
+/// The whole report. `program` is bdock's name and version.
+pub fn report(program: str, f: Facts, checks: Vec<Check>) -> str {
+    let system = if f.system.is_empty() { "an unknown system" } else { f.system.clone() }
+    let out = "$program on $system${if f.wsl { " in WSL" } else { "" }}\n\n"
+    let warned = false
+    for c in checks {
+        let mark = match c.mark { .Fine => "ok  ", .Warn => "warn", .Bad => "FAIL" }
+        if c.mark is .Warn { warned = true }
+        let what = c.what.clone()
+        while what.len() < 14 { what = "$what " }
+        out = "$out$mark  $what  ${c.text}\n"
+        for l in c.fix.lines() { out = "$out      -> $l\n" }
+    }
+    let end = if broken(checks) {
+        "bdock cannot work yet. Fix the first FAIL, then run bdock doctor again."
+    } else if warned {
+        "bdock works, but not all of it."
+    } else {
+        "Everything bdock needs works."
+    }
+    "$out\n$end\n"
+}
+
+/// The name in an /etc/os-release file, or "".
+pub fn system_name(os_release: str) -> str {
+    for l in os_release.lines() {
+        if l.starts_with("PRETTY_NAME=") {
+            let name = l[12..l.len()]
+            if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") { return name[1..name.len() - 1].clone() }
+            return name.clone()
+        }
+    }
+    ""
+}
+
+/// What `argv` prints, trimmed, or "" when it is missing or fails.
+fn printed(argv: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.timeout_ns = PATIENCE_NS
+    let got = try std.sys.Process.run_status(cmd)
+    if got is .Ok(out) && out.status is .Code(0) { return out.stdout.trim().clone() }
+    ""
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
+}
+
+pub fn gather(sock: str) -> Facts
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let shut = bdock.docker.knock(sock)
+    let engine: Option<bdock.docker.Engine> = .None
+    let engine_error = ""
+    if shut is .None {
+        try { engine = .Some(bdock.docker.engine(sock)?) } catch { bdock.docker.Failed { message } => engine_error = message }
+    }
+    let groups = printed(["sh", "-c", "id -nG \"$$(id -un)\""])
+    Facts {
+        system: system_name(text_of("/etc/os-release")),
+        wsl: std.text.ascii_lower_str(text_of("/proc/sys/kernel/osrelease")).contains("microsoft"),
+        systemd: (try std.sys.Fs.exists("/run/systemd/system")).ok() ?? false,
+        sock: sock.clone(),
+        shut, engine, engine_error,
+        installed: !printed(["sh", "-c", "command -v dockerd"]).is_empty(),
+        member: std.text.split_whitespace(groups).contains("docker"),
+        command: printed(["sh", "-c", "readlink -f \"$$(command -v docker)\""]),
+        compose: printed(["docker", "compose", "version", "--short"]),
+    }
+}

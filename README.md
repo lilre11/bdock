@@ -37,13 +37,14 @@ from the [latest release](https://github.com/lilre11/bdock/releases/latest) and 
 
 Type `bdock` to open the app, or `bdock ls` to print the containers and exit. `bdock ls` writes one
 line per container with tab-separated fields: name, image, status, ports and Compose project (empty
-when there is none). `bdock --version` prints the version, and running `setup.sh` again updates it.
+when there is none). `bdock doctor` checks your setup and says how to fix what is wrong.
+`bdock --version` prints the version, and running `setup.sh` again updates it.
 
 Containers that `docker compose` started are grouped by project, A to Z, with the project's name in
 the PROJECT column; the rest come last. Within each group they are sorted by name, so a recreated
 container keeps its place.
 
-`S`, `A`, `R` and `D` always act on the whole project, including any of its containers that `/` or `f` hides.
+`L`, `S`, `A`, `R` and `D` always act on the whole project, including any of its containers that `/` or `f` hides.
 
 While containers are running, the CPU and MEM columns show how busy each one is, refreshed with the
 list. CPU is like `docker stats`: 100% is one full core, so a container using two cores shows 200%.
@@ -59,6 +60,7 @@ commands, which often hold passwords.
 | Up, Down | Choose a container |
 | `s` | Start it, or stop it after asking |
 | `r` | Restart it, after asking |
+| `L` | Follow the logs of its whole Compose project together, in order of time, with each line behind its container's name. Stopped containers are included. The other log keys work the same |
 | `S` | Stop its whole Compose project after asking, or start it if none of it is running |
 | `A` | Start the stopped rest of its Compose project, after asking. What already runs is left alone |
 | `R` | Restart its whole Compose project, after asking |
@@ -87,6 +89,10 @@ address to open yourself.
 Some tools give their containers only Compose's project label, so `docker compose` can't find them.
 bdock still groups them, and there `S`, `A`, `R` and `D` act on each container directly, A to Z by name,
 without the `docker` command. `D` keeps their network.
+
+If something doesn't work, run `bdock doctor`. It checks systemd, Docker and your permission to use it,
+Docker Desktop, the `docker` command and Compose, and changes nothing. It exits with 1 if something
+keeps bdock from working. When you report a problem, please include what it prints.
 
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
@@ -119,6 +125,7 @@ Pushing a version tag, such as `v0.6.0`, makes GitHub run it and draft a release
 | --- | --- |
 | `docker.blood` | The Docker client: HTTP over a Unix socket, and reading the replies |
 | `main.blood` | The app: screens, keys and background tasks |
+| `doctor.blood` | The checks of `bdock doctor` |
 | `*_tests.blood` | Tests. They need no Docker |
 
 ## License

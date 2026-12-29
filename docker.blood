@@ -160,6 +160,34 @@ fn error_text(r: Reply) -> str {
     if text.is_empty() { fallback } else { text }
 }
 
+// ---- For `bdock doctor`
+
+/// Why the socket cannot be opened, or `.None` when it can.
+pub fn knock(sock: str) -> Option<std.sys.IoKind> needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(sock) catch { std.sys.IoError { kind, .. } => return .Some(kind) }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+pub struct Engine {
+    pub version: str
+    /// Who made it, such as "Docker Desktop 4.50.0 (209931)", or "".
+    pub platform: str
+}
+
+pub fn parse_engine(body: [u8]) -> Engine fails { Failed } {
+    let v = parse_body(body)?
+    Engine {
+        version: text_at(v, "Version"),
+        platform: if v.get_view("Platform") is .Some(p) { text_at(p, "Name") } else { "" },
+    }
+}
+
+pub fn engine(sock: str) -> Engine needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let r = request(sock, "GET", "/version", PATIENCE_NS)?
+    parse_engine(r.body.view_of())?
+}
+
 // ---- JSON helpers. A missing or odd field reads as "" or 0, never as a crash.
 
 fn text_at(v: std.json.Value, key: str) -> str {
@@ -368,10 +396,92 @@ pub fn unframe(body: [u8]) -> Vec<u8> {
 
 pub fn logs(sock: str, id: str, tail: u64) -> Vec<str>
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
-    let r = request(sock, "GET", "/containers/$id/logs?stdout=1&stderr=1&tail=$tail", PATIENCE_NS)?
+    log_lines(sock, id, tail, "")?
+}
+
+fn log_lines(sock: str, id: str, tail: u64, more: str) -> Vec<str>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let r = request(sock, "GET", "/containers/$id/logs?stdout=1&stderr=1&tail=$tail$more", PATIENCE_NS)?
     let raw = if r.framed { unframe(r.body.view_of()) } else { r.body.clone() }
     let text = std.text.from_utf8_lossy(raw.view_of())
     text.lines()
+}
+
+/// One log line of a container in a project, with the time Docker received it.
+pub struct Stamped {
+    /// Docker's own text, always 30 characters in UTC, so comparing two as text compares the times.
+    pub at: str
+    pub name: str
+    pub text: str
+}
+
+pub struct ProjectLogs {
+    pub lines: Vec<Stamped>
+    /// The containers whose logs Docker could not give, for example because of their logging driver.
+    pub missed: Vec<str>
+}
+
+/// How long Docker's timestamps are: "2026-12-29T09:26:32.013063950Z".
+const STAMP: u64 = 30
+
+/// Splits the timestamps off `lines`. A line without one gets the time of the line before it, so
+/// that it stays there.
+pub fn stamped(name: str, lines: Vec<str>) -> Vec<Stamped> {
+    let out: Vec<Stamped> = []
+    let at = ""
+    for l in lines {
+        let raw = std.bytes.of_str(l)
+        let text = l.clone()
+        if raw.len() > STAMP && raw[4] == '-' && raw[10] == 'T' && raw[STAMP - 1] == 'Z' && raw[STAMP] == ' ' {
+            at = l[0..STAMP].clone()
+            text = l[STAMP + 1..l.len()].clone()
+        }
+        out.push(Stamped { at: at.clone(), name: name.clone(), text })
+    }
+    out
+}
+
+/// The latest `most` lines of all `groups` together, oldest first. The lines of one group keep their
+/// order, whatever their times say.
+pub fn merged(groups: Vec<Vec<Stamped>>, most: u64) -> Vec<Stamped> {
+    let left: Vec<u64> = []
+    for g in groups { left.push(g.len()) }
+    let back: Vec<Stamped> = []
+    while back.len() < most {
+        let pick: Option<u64> = .None
+        for i in 0..groups.len() {
+            if left[i] == 0 { continue }
+            if pick is .Some(p) && before(groups[i][left[i] - 1].at, groups[p][left[p] - 1].at) { continue }
+            pick = .Some(i)
+        }
+        let .Some(p) = pick else { break }
+        left[p] -= 1
+        back.push(groups[p][left[p]].clone())
+    }
+    let out: Vec<Stamped> = []
+    for i in 0..back.len() { out.push(back[back.len() - 1 - i].clone()) }
+    out
+}
+
+/// `web-1` for `shop-web-1` in project `shop`, as `docker compose logs` writes it.
+pub fn short_name(name: str, project: str) -> str {
+    let start = "$project-"
+    if name.starts_with(start) && name.len() > start.len() { name[start.len()..name.len()].clone() } else { name.clone() }
+}
+
+/// The latest `tail` lines of a project's containers together, the stopped ones too: one that
+/// crashed is often the one to read. It looks the containers up each time, so new ones join in.
+pub fn project_logs(sock: str, project: str, tail: u64) -> ProjectLogs
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let groups: Vec<Vec<Stamped>> = []
+    let missed: Vec<str> = []
+    for c in containers(sock)? {
+        if c.project != project { continue }
+        let name = short_name(c.name, project)
+        let got = try log_lines(sock, c.id, tail, "&timestamps=1")
+        if got is .Ok(lines) { groups.push(stamped(name, lines)) } else { missed.push(name) }
+    }
+    ProjectLogs { lines: merged(groups, tail), missed }
 }
 
 // ---- Details
