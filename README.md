@@ -84,10 +84,9 @@ also runs its finished one-off containers again. `o` and `c`
 use Windows' own `explorer.exe` and `clip.exe`, so they need WSL. Elsewhere the note for `o` shows the
 address to open yourself.
 
-Some tools, such as the Supabase CLI, label their containers as a Compose project without
-using Compose, so `docker compose` can't find them. bdock still groups them, and there `S`,
-`A`, `R` and `D` act on each container directly, A to Z by name, without the `docker` command. `D` keeps
-their network.
+Some tools give their containers only Compose's project label, so `docker compose` can't find them.
+bdock still groups them, and there `S`, `A`, `R` and `D` act on each container directly, A to Z by name,
+without the `docker` command. `D` keeps their network.
 
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
