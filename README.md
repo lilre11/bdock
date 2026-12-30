@@ -3,13 +3,13 @@
 Run Docker on Windows without Docker Desktop, and manage it from a tiny terminal app written in
 [Blood](https://github.com/anomalyco/blood).
 
-![bdock listing seven containers, most of them in two Compose projects](screenshot.svg)
+![A short film of bdock: it lists the containers by project, S starts the whole shop project, and L follows all its logs together](film.gif)
 
 There are two parts, and you can use either one alone:
 
 - **`setup.sh`** installs Docker Engine inside Ubuntu on WSL2 and can keep it running in the background.
-- **`bdock`** is a single 1.5 MB program that lists containers, starts and stops them, follows logs and
-  frees disk space. It talks straight to Docker's socket.
+- **`bdock`** is a single 1.5 MB program that lists containers, starts and stops them one by one or a
+  whole Compose project at once, follows logs and frees disk space. It talks straight to Docker's socket.
 
 This is a young hobby project on a pre-alpha language. If you want something mature, use
 [lazydocker](https://github.com/jesseduffield/lazydocker).
@@ -43,6 +43,8 @@ when there is none). `bdock doctor` checks your setup and says how to fix what i
 Containers that `docker compose` started are grouped by project, A to Z, with the project's name in
 the PROJECT column; the rest come last. Within each group they are sorted by name, so a recreated
 container keeps its place.
+
+![bdock listing seven containers, most of them in two Compose projects](screenshot.svg)
 
 `L`, `S`, `A`, `R` and `D` always act on the whole project, including any of its containers that `/` or `f` hides.
 
