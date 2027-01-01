@@ -49,6 +49,12 @@ pub struct Image {
     pub bytes: u64
 }
 
+pub struct Network {
+    pub id: str
+    pub name: str
+    pub driver: str
+}
+
 pub struct Disk {
     pub images: Usage
     pub containers: Usage
@@ -58,6 +64,8 @@ pub struct Disk {
     pub unused: Vec<Volume> = []
     /// The images no container is made from, running or stopped: largest first, then by name.
     pub unused_images: Vec<Image> = []
+    /// The networks no container refers to, running or not, by name. Built-in ones are left out.
+    pub unused_networks: Vec<Network> = []
 }
 
 /// What went wrong, in words the user can act on.
@@ -380,6 +388,8 @@ pub fn act_on_project(sock: str, verb: str, project: str) needs { std.sys.Proces
 // ---- Logs
 
 /// Without a TTY, Docker wraps output in frames: 1 byte stream, 3 zero bytes, 4 bytes big-endian length.
+/// A line longer than 16 KB takes several frames, and Docker puts a timestamp on each of them. Only the
+/// one that starts the line is kept.
 pub fn unframe(body: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     let at: u64 = 0
@@ -388,15 +398,18 @@ pub fn unframe(body: [u8]) -> Vec<u8> {
             + body[at + 6].to_u64() * 256 + body[at + 7].to_u64()
         let from = at + 8
         let to = std.num.min(from + size, body.len())
-        for b in body[from..to] { out.push(b) }
+        let start = from
+        if !out.is_empty() && out[out.len() - 1] != '\n' && starts_stamped(body[from..to]) { start += STAMP + 1 }
+        for b in body[start..to] { out.push(b) }
         at = from + size
     }
     out
 }
 
+/// The latest `tail` log lines of a container, each behind its timestamp; `stamped` splits them.
 pub fn logs(sock: str, id: str, tail: u64) -> Vec<str>
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
-    log_lines(sock, id, tail, "")?
+    log_lines(sock, id, tail, "&timestamps=1")?
 }
 
 fn log_lines(sock: str, id: str, tail: u64, more: str) -> Vec<str>
@@ -424,15 +437,43 @@ pub struct ProjectLogs {
 /// How long Docker's timestamps are: "2026-12-29T09:26:32.013063950Z".
 const STAMP: u64 = 30
 
+/// Whether `raw` is exactly one of Docker's timestamps.
+pub fn is_stamp(raw: [u8]) -> bool {
+    if raw.len() != STAMP { return false }
+    for i in 0..STAMP {
+        let b = raw[i]
+        let ok = if i == 4 || i == 7 {
+            b == '-'
+        } else if i == 10 {
+            b == 'T'
+        } else if i == 13 || i == 16 {
+            b == ':'
+        } else if i == 19 {
+            b == '.'
+        } else if i == STAMP - 1 {
+            b == 'Z'
+        } else {
+            b >= '0' && b <= '9'
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `raw` starts with a timestamp and the space after it. Both are ASCII, so the text can
+/// safely be cut behind either.
+fn starts_stamped(raw: [u8]) -> bool {
+    raw.len() > STAMP && raw[STAMP] == ' ' && is_stamp(raw[0..STAMP])
+}
+
 /// Splits the timestamps off `lines`. A line without one gets the time of the line before it, so
 /// that it stays there.
 pub fn stamped(name: str, lines: Vec<str>) -> Vec<Stamped> {
     let out: Vec<Stamped> = []
     let at = ""
     for l in lines {
-        let raw = std.bytes.of_str(l)
         let text = l.clone()
-        if raw.len() > STAMP && raw[4] == '-' && raw[10] == 'T' && raw[STAMP - 1] == 'Z' && raw[STAMP] == ' ' {
+        if starts_stamped(std.bytes.of_str(l)) {
             at = l[0..STAMP].clone()
             text = l[STAMP + 1..l.len()].clone()
         }
@@ -801,9 +842,87 @@ pub fn parse_disk(body: [u8]) -> Disk fails { Failed } {
     }
 }
 
+/// Whether `said`, as a container names a network, means the network `id` called `name`. Docker takes
+/// a name, an id or the start of one; 12 characters is the short id it shows.
+fn means_network(said: str, id: str, name: str) -> bool {
+    said == name || said == id || (said.len() >= 12 && id.starts_with(said))
+}
+
+/// Whether container `c`, in any state, refers to this network, or does not say. One that was never
+/// started can have an empty `NetworkID`, so the names and its `NetworkMode` count too.
+fn may_use_network(c: std.json.Value, id: str, name: str) -> bool {
+    let .Some(settings) = c.get_view("NetworkSettings") else { return true }
+    let .Some(all) = settings.get_view("Networks") else { return true }
+    match all {
+        .Null => {}
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if means_network(keys[i], id, name) { return true }
+                if means_network(text_at(values[i], "NetworkID"), id, name) { return true }
+            }
+        }
+        _ => return true,
+    }
+    if c.get_view("HostConfig") is .Some(h) { means_network(text_at(h, "NetworkMode"), id, name) } else { false }
+}
+
+/// Whether any container in Docker's list may use this network. A list that cannot be read counts as
+/// yes, so a network is never removed on a guess. Docker can write an empty list as null.
+fn any_may_use_network(list: std.json.Value, id: str, name: str) -> bool {
+    match list {
+        .Null => false,
+        .List { items } => {
+            for i in 0..items.len() { if may_use_network(items[i], id, name) { return true } }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// `any_may_use_network` for the reply to `/containers/json`.
+pub fn network_taken(containers: [u8], id: str, name: str) -> bool {
+    let v = parse_body(containers) catch { Failed { .. } => return true }
+    any_may_use_network(v, id, name)
+}
+
+/// The networks in `networks`, the reply to `/networks`, that no container in `df`, the reply to
+/// `/system/df`, refers to, by name. Those Docker makes itself are left out. A stopped container counts
+/// too: Docker would let its network go, but then it cannot start again.
+pub fn unused_networks(networks: [u8], df: [u8]) -> Vec<Network> fails { Failed } {
+    let all = parse_body(networks)?
+    let measured = parse_body(df)?
+    let out: Vec<Network> = []
+    let .Some(list) = measured.get_view("Containers") else { return out }
+    for i in 0..all.len() {
+        if all.at_view(i) is .Some(x) {
+            let net = Network { id: text_at(x, "Id"), name: text_at(x, "Name"), driver: text_at(x, "Driver") }
+            if net.id.is_empty() || net.name.is_empty() { continue }
+            if net.name is "bridge" | "host" | "none" | "docker_gwbridge" { continue }
+            // A missing flag counts as set, so an odd network is never offered for removal.
+            if text_at(x, "Scope") != "local" || flag_at(x, "Ingress", true) || flag_at(x, "ConfigOnly", true) { continue }
+            if any_may_use_network(list, net.id, net.name) { continue }
+            // Insertion sort, like `unused_volumes`.
+            let at = out.len()
+            for k in 0..out.len() {
+                if before(net.name, out[k].name) {
+                    at = k
+                    break
+                }
+            }
+            let _ = try out.insert(at, move net)
+        }
+    }
+    out
+}
+
 pub fn disk(sock: str) -> Disk needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    // The networks come first: measuring can take minutes, and the containers must be the newer of
+    // the two, so that one made meanwhile counts.
+    let nets = request(sock, "GET", "/networks", PATIENCE_NS)?
     let r = request(sock, "GET", "/system/df", 0)?
-    parse_disk(r.body.view_of())?
+    let d = parse_disk(r.body.view_of())?
+    d.unused_networks = unused_networks(nets.body.view_of(), r.body.view_of())?
+    d
 }
 
 /// Deletes volume `name` and every file in it. Without `force`, Docker refuses one that a container
@@ -816,6 +935,14 @@ pub fn remove_volume(sock: str, name: str) needs { std.sys.Unix, std.sys.Net, st
 /// one with more than one tag, rather than only untagging it; either way the user sees its message.
 pub fn remove_image(sock: str, id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
     let _ = request(sock, "DELETE", "/images/$id", 0)?
+}
+
+/// Deletes network `id`, called `name`. Docker refuses only one that a running container uses, so this
+/// looks again for any container that came to use it since disk use was measured.
+pub fn remove_network(sock: str, id: str, name: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Failed } {
+    let r = request(sock, "GET", "/containers/json?all=1", PATIENCE_NS)?
+    if network_taken(r.body.view_of(), id, name) { fail Failed { message: "A container uses $name now, so it was kept" } }
+    let _ = request(sock, "DELETE", "/networks/$id", 0)?
 }
 
 /// What clean-up removes: untagged images that no container uses, and build cache.

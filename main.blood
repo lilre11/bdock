@@ -7,8 +7,11 @@ pub const VERSION: str = "0.7.0"
 const LOG_LINES: u64 = 500
 const REFRESH_NS: u64 = 1_500_000_000
 
-/// How long Windows may take to accept a copy, so that a stuck one does not hold up other work.
+/// How long a clipboard tool may take to accept a copy, so that a stuck one does not hold up other work.
 const COPY_PATIENCE_NS: u64 = 10_000_000_000
+
+/// How long to wait for xdg-open to fail. Some browsers keep it running for as long as they are open.
+const OPEN_PATIENCE_NS: u64 = 3_000_000_000
 
 /// What the refresher should keep up to date.
 pub enum Watch {
@@ -31,15 +34,18 @@ pub enum Job {
     /// carry only the project label. It carries their ids, so a changing list cannot redirect it.
     Group { verb: str, name: str, ids: Vec<str> }
     Prune
-    /// Opens `url` in the Windows browser. `opened` is the note once it is open.
+    /// Opens `url` in the browser. `opened` is the note once it is open.
     Open { url: str, opened: str }
-    /// Puts `bytes`, from `clip_bytes`, on the Windows clipboard. `copied` is the note once it is there.
-    Copy { bytes: Vec<u8>, copied: str }
+    /// Puts `lines` on the clipboard. `copied` is the note once they are there.
+    Copy { lines: Vec<str>, copied: str }
     /// Deletes a volume that no container used when disk use was measured.
     Volume { name: str }
     /// Deletes an image that no container was made from when disk use was measured. It carries the
     /// id, so a new measurement cannot redirect it; `name` is only shown.
     Image { id: str, name: str }
+    /// Deletes a network that no container used when disk use was measured. Like `Image`, it goes by
+    /// id; `name` is shown, and finds containers that came to use it since.
+    Network { id: str, name: str }
 }
 
 /// A container to open a shell in. Like `Job`, it names its container, so a changing list cannot
@@ -47,6 +53,29 @@ pub enum Job {
 pub struct Shell {
     pub id: str
     pub name: str
+}
+
+/// The ports to choose from when a container publishes more than one. Like `Job`, it keeps its own
+/// copy, so a changing list cannot redirect it.
+pub struct PortPick {
+    pub name: str
+    pub ports: Vec<u64>
+    pub table: tui.kit.TableState = tui.kit.TableState.new()
+}
+
+/// What the environment says about a desktop on this computer, which Linux's own browser and
+/// clipboard tools need. Under WSL the Windows ones come first.
+@derive(Copy)
+pub struct Desk {
+    pub wayland: bool = false
+    pub x11: bool = false
+    /// The user named a browser in BROWSER, which xdg-open uses even without a desktop.
+    pub browser: bool = false
+}
+
+/// The desktop for these values of WAYLAND_DISPLAY, DISPLAY and BROWSER, each "" when not set.
+pub fn desk_from(wayland: str, display: str, browser: str) -> Desk {
+    Desk { wayland: !wayland.is_empty(), x11: !display.is_empty(), browser: !browser.is_empty() }
 }
 
 pub enum Msg {
@@ -61,6 +90,7 @@ pub enum Msg {
     Done { text: str }
     Problem { text: str }
     Pick { at: u64 }
+    OpenPort { at: u64 }
     Yes
     No
 }
@@ -92,17 +122,32 @@ pub fn loads(before: Vec<bdock.docker.Sample>, after: Vec<bdock.docker.Sample>) 
 @derive(Copy, Eq)
 pub enum Screen { List, Logs, Disk, Details }
 
+/// What the disk screen lists below the totals, of the things no container uses.
+@derive(Copy, Eq)
+pub enum DiskTab { Volumes, Images, Networks }
+
 /// Which containers the list shows, as `f` steps through them.
 @derive(Copy, Eq)
 pub enum Show { All, Running, Stopped }
 
+/// The order of the list, as `b` steps through it. `Project` is the order of `items`.
+@derive(Copy, Eq)
+pub enum Sort { Project, Cpu, Memory, Status }
+
+/// One row of the log screen: bytes `from` to `to` of log line `line`.
+@derive(Copy)
+pub struct LogRow { pub line: u64, pub from: u64, pub to: u64 }
+
 pub struct State {
     pub screen: Screen = .List
-    /// Every container. Work on a whole project looks here, so a filter cannot hide part of one.
+    /// Every container, by project and name. Work on a whole project looks here, so a filter cannot hide
+    /// part of one and `sort` cannot change the order it goes in.
     pub items: Vec<bdock.docker.Container> = []
-    /// The containers the list shows: those of `items` that pass `show` and `list_find`.
+    /// The containers the list shows: those of `items` that pass `show` and `list_find`, in the
+    /// order of `sort`.
     pub view: Vec<bdock.docker.Container> = []
     pub show: Show = .All
+    pub sort: Sort = .Project
     /// The text to look for in names, images and projects, or "" to show them all.
     pub list_find: str = ""
     /// The chosen row in `view`.
@@ -125,13 +170,27 @@ pub struct State {
     pub log_id: str = ""
     /// The project on the log screen, or "" when it shows one container.
     pub log_project: str = ""
-    /// For a project, what tells each of `log_lines` apart: its time and container.
+    /// What tells each of `log_lines` apart: for a project its time and container, for one container
+    /// the line as Docker sent it, with its time.
     pub log_keys: Vec<str> = []
     /// The project's containers whose logs could not be read, split by commas.
     pub log_missed: str = ""
     pub log_name: str = ""
+    /// Every line, without its timestamp, also those that `log_only` hides.
     pub log_lines: Vec<str> = []
-    /// Lines scrolled up from the end; 0 follows new output.
+    /// Docker's timestamp of each of `log_lines`, or "".
+    pub log_times: Vec<str> = []
+    /// What the screen scrolls through: `log_lines` after `log_only` and `log_wrap`. `lay_out` makes it.
+    pub log_rows: Vec<LogRow> = []
+    /// The text width `log_rows` was made for.
+    pub log_laid: u64 = 0
+    /// Long lines continue on the next row.
+    pub log_wrap: bool = false
+    /// Each line has its time before it.
+    pub log_stamps: bool = false
+    /// Only the lines with `find` are shown. Never set while `find` is "".
+    pub log_only: bool = false
+    /// Rows scrolled up from the end; 0 follows new output.
     pub log_up: u64 = 0
     /// Columns scrolled right, to read long lines.
     pub log_left: u64 = 0
@@ -154,12 +213,16 @@ pub struct State {
     pub disk: Option<bdock.docker.Disk> = .None
     /// The chosen row among the volumes no container uses, on the disk screen.
     pub vol_table: tui.kit.TableState = tui.kit.TableState.new()
-    /// The disk screen shows the images no container uses instead of such volumes.
-    pub disk_images: bool = false
+    /// What the disk screen lists: `v`, `i` and `n` choose.
+    pub disk_tab: DiskTab = .Volumes
     /// The chosen row among the images no container uses, on the disk screen.
     pub img_table: tui.kit.TableState = tui.kit.TableState.new()
+    /// The chosen row among the networks no container uses, on the disk screen.
+    pub net_table: tui.kit.TableState = tui.kit.TableState.new()
     /// Work waiting for a yes. It names its container, so a changing list cannot redirect it.
     pub ask: Option<Job> = .None
+    /// The open port picker.
+    pub ports: Option<PortPick> = .None
     pub rows: u64 = 20
     pub cols: u64 = 78
     /// Work for the background tasks, sent after each event.
@@ -243,8 +306,8 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
         let on = c.running()
         let mood = if c.unhealthy() { danger } else if on { ok } else { quiet }
         // The project is named once per group, and again on the top row so a scrolled list says
-        // whose containers it shows.
-        let first = i == from || s.view[i - 1].project != c.project
+        // whose containers it shows. In another order a group is split up, so every row names it.
+        let first = s.sort != .Project || i == from || s.view[i - 1].project != c.project
         // Not tui.kit.table_row: its rows take focus, and a focused row swallows Enter.
         v.indexed(i) { mut v =>
             v.row_keyed("row", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: !s.lost && i == s.table.selected }) { mut v =>
@@ -266,7 +329,7 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
     }
 }
 
-/// The first and one-past-last log line to show.
+/// The first and one-past-last log row to show.
 pub fn log_window(total: u64, rows: u64, up: u64) -> (u64, u64) {
     let most = if total > rows { total - rows } else { 0 }
     let to = total - std.num.min(up, most)
@@ -301,8 +364,8 @@ pub fn moved_to(old: Vec<str>, new: Vec<str>, at: u64) -> u64 {
     0
 }
 
-/// `line` without its first `cols` columns.
-pub fn skip_columns(line: str, cols: u64) -> str {
+/// Where `line` starts without its first `cols` columns.
+pub fn skipped(line: str, cols: u64) -> u64 {
     let at: u64 = 0
     let gone: u64 = 0
     while at < line.len() && gone < cols {
@@ -310,14 +373,100 @@ pub fn skip_columns(line: str, cols: u64) -> str {
         gone += std.text.str_width(line[at..next])
         at = next
     }
-    line[at..line.len()].clone()
+    at
+}
+
+/// The bytes of `line` that go on each row of `cols` columns. Unlike `wrap_text` it keeps every space,
+/// because in a log the indentation matters.
+pub fn wrap_at(line: str, cols: u64) -> Vec<(u64, u64)> {
+    let room = std.num.max(cols, 1)
+    // No character is wider than its bytes.
+    if line.len() <= room { return [(0, line.len())] }
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let wide: u64 = 0
+    while at < line.len() {
+        let next = std.text.next_grapheme(line, at)
+        let w = std.text.str_width_range(line, at, next)
+        // A character wider than the whole row still gets one.
+        if wide + w > room && at > from {
+            out.push((from, at))
+            from = at
+            wide = 0
+        }
+        wide += w
+        at = next
+    }
+    out.push((from, line.len()))
+    out
+}
+
+/// The columns a timestamp takes: "2026-12-29 09:26:32Z" and a space.
+const TIME_COLS: u64 = 21
+
+/// Docker's timestamp as the logs show it, to the second and in UTC, or "" when `at` is not one.
+pub fn time_text(at: str) -> str {
+    if !bdock.docker.is_stamp(std.bytes.of_str(at)) { return "" }
+    "${at[0..10]} ${at[11..19]}Z"
+}
+
+/// The columns left for the text of a log line.
+fn log_text_cols(s: State) -> u64 {
+    if !s.log_stamps { return s.cols }
+    if s.cols > TIME_COLS + 10 { s.cols - TIME_COLS } else { 10 }
 }
 
 /// How far right the logs can scroll: just enough to show the end of the longest line.
 fn most_left(s: State) -> u64 {
+    if s.log_wrap { return 0 }
     let widest: u64 = 0
-    for l in s.log_lines { widest = std.num.max(widest, std.text.str_width(l)) }
-    if widest > s.cols { widest - s.cols } else { 0 }
+    for r in s.log_rows { widest = std.num.max(widest, std.text.str_width(s.log_lines[r.line])) }
+    let room = log_text_cols(s)
+    if widest > room { widest - room } else { 0 }
+}
+
+/// The line and byte where the bottom row starts, or `.None` while following.
+fn held(s: State) -> Option<(u64, u64)> {
+    if s.log_up == 0 || s.log_rows.is_empty() { return .None }
+    let (_, to) = log_window(s.log_rows.len(), s.rows, s.log_up)
+    if to == 0 { return .None }
+    let r = s.log_rows[to - 1]
+    .Some((r.line, r.from))
+}
+
+/// The row that holds byte `byte` of line `line`, or the last one before it when that is not shown.
+fn row_at(s: State, line: u64, byte: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..s.log_rows.len() {
+        let r = s.log_rows[i]
+        if r.line > line || (r.line == line && r.from > byte) { break }
+        at = i
+    }
+    at
+}
+
+/// Makes `log_rows` again, after a change to the lines, the width or what is shown. The row at
+/// `hold` stays at the bottom of the screen; without one it follows the end.
+fn lay_out(mut s: State, hold: Option<(u64, u64)>) {
+    let cols = log_text_cols(s)
+    let rows: Vec<LogRow> = []
+    for i in 0..s.log_lines.len() {
+        if s.log_only && find_in(s.log_lines[i], s.find, 0) is .None { continue }
+        if s.log_wrap {
+            for (from, to) in wrap_at(s.log_lines[i], cols) { rows.push(LogRow { line: i, from, to }) }
+        } else {
+            rows.push(LogRow { line: i, from: 0, to: s.log_lines[i].len() })
+        }
+    }
+    s.log_rows = rows
+    s.log_laid = cols
+    s.log_up = 0
+    let total = s.log_rows.len()
+    if hold is .Some((line, byte)) && total > s.rows {
+        s.log_up = std.num.min(total - 1 - row_at(s, line, byte), total - s.rows)
+    }
+    s.log_left = std.num.min(s.log_left, most_left(s))
 }
 
 /// Where `needle` next occurs in `line`, from byte `from` on. Capital A to Z and small letters count as
@@ -327,34 +476,70 @@ pub fn find_in(line: str, needle: str, from: u64) -> Option<u64> {
     (try std.text.find_from(std.text.ascii_lower_str(line), std.text.ascii_lower_str(needle), from)).ok()
 }
 
-/// One log line with every `needle` in it highlighted, most strongly on the line the search is on.
-fn draw_found(line: str, needle: str, here: bool, mut v: tui.View<Msg>) {
+/// The parts of `line[from..to]` that belong to a `needle`. It looks in the whole line, because one can
+/// go on across the edge of a row.
+pub fn found_in(line: str, needle: str, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if needle.is_empty() { return out }
+    // Changed to small letters once: a long line can have thousands of matches.
+    let low = std.text.ascii_lower_str(line)
+    let small = std.text.ascii_lower_str(needle)
+    let at: u64 = 0
+    while (try std.text.find_from(low, small, at)).ok() is .Some(hit) {
+        if hit >= to { break }
+        at = hit + small.len()
+        if at > from { out.push((std.num.max(hit, from), std.num.min(at, to))) }
+    }
+    out
+}
+
+/// `line[start..end]` with `hits` highlighted, most strongly on the line the search is on.
+fn draw_found(line: str, start: u64, end: u64, hits: Vec<(u64, u64)>, here: bool, mut v: tui.View<Msg>) {
     let plain: tui.Style = .{ foreground: v.theme().text.foreground }
     let color = if here { v.theme().accent.foreground } else { v.theme().text.foreground }
     let hit: tui.Style = .{ foreground: color, reverse: true, bold: here }
     v.rich(.{ width: .Fill }) { mut v =>
-        let at: u64 = 0
-        while find_in(line, needle, at) is .Some(from) {
+        let at = start
+        for (from, to) in hits {
             if from > at { v.span(line[at..from], plain) }
-            at = from + needle.len()
-            v.span(line[from..at], hit)
+            v.span(line[from..to], hit)
+            at = to
         }
-        if at < line.len() { v.span(line[at..line.len()], plain) }
+        if at < end { v.span(line[at..end], plain) }
+    }
+}
+
+fn draw_log_text(s: State, r: LogRow, mut v: tui.View<Msg>) {
+    let line = s.log_lines[r.line]
+    let from = if s.log_wrap { r.from } else { skipped(line, s.log_left) }
+    let hits = found_in(line, s.find, from, r.to)
+    if hits.is_empty() {
+        v.text(line[from..r.to], .{ width: .Fill })
+    } else {
+        draw_found(line, from, r.to, hits, r.line == s.find_at, mut v)
     }
 }
 
 fn draw_logs(s: State, mut v: tui.View<Msg>) {
+    if s.log_only && s.log_rows.is_empty() {
+        v.text("No line has ${one_line(s.find)} any more. Press Esc to show all lines.", .{ dim: true })
+        return
+    }
     if s.log_lines.is_empty() {
         v.text("No output yet.", .{ dim: true })
         return
     }
-    let (from, to) = log_window(s.log_lines.len(), s.rows, s.log_up)
+    let (from, to) = log_window(s.log_rows.len(), s.rows, s.log_up)
     for i in from..to {
-        let line = skip_columns(s.log_lines[i], s.log_left)
-        if find_in(line, s.find, 0) is .Some(_) {
-            draw_found(line, s.find, i == s.find_at, mut v)
+        let r = s.log_rows[i]
+        if s.log_stamps {
+            v.row(.{ width: .Fill }) { mut v =>
+                let time = if r.from == 0 { time_text(s.log_times[r.line]) } else { "" }
+                v.text(time, .{ width: .Fixed(TIME_COLS.to_u16()), dim: true })
+                draw_log_text(s, r, mut v)
+            }
         } else {
-            v.text(line, .{ width: .Fill })
+            draw_log_text(s, r, mut v)
         }
     }
 }
@@ -374,74 +559,66 @@ fn draw_disk(s: State, mut v: tui.View<Msg>) {
         }
     }
     v.text("")
-    if s.disk_images {
-        draw_images(s, d, mut v)
-        return
+    match s.disk_tab {
+        .Volumes => draw_unused(
+            s, s.vol_table, "Volumes no container uses", "Every volume is used by a container.",
+            [.{ title: "VOLUME", width: .Fill }, .{ title: "SIZE", width: .Fixed(10), align: .End }],
+            { i => (d.unused[i].name.clone(), bdock.docker.size_text(d.unused[i].bytes)) }, mut v,
+        ),
+        .Images => draw_unused(
+            s, s.img_table, "Images no container uses", "Every image is used by a container.",
+            [.{ title: "IMAGE", width: .Fill }, .{ title: "SIZE", width: .Fixed(10), align: .End }],
+            { i => (d.unused_images[i].name.clone(), bdock.docker.size_text(d.unused_images[i].bytes)) }, mut v,
+        ),
+        .Networks => draw_unused(
+            s, s.net_table, "Networks no container uses", "Every network is built in or used by a container.",
+            [.{ title: "NETWORK", width: .Fill }, .{ title: "DRIVER", width: .Fixed(10) }],
+            { i => (d.unused_networks[i].name.clone(), d.unused_networks[i].driver.clone()) }, mut v,
+        ),
     }
-    if d.unused.is_empty() {
-        v.text("Every volume is used by a container.", .{ dim: true })
+}
+
+/// The open tab of the disk screen, below the totals: what no container uses, or `empty` when there
+/// is none. `row` gives the two cells of a row. They come from Docker, so they are cleaned here.
+fn draw_unused(
+    s: State, table: tui.kit.TableState, heading: str, empty: str, cols: Vec<tui.kit.TableCol>,
+    row: u64 -> (str, str), mut v: tui.View<Msg>,
+) {
+    let count = unused_count(s, s.disk_tab)
+    if count == 0 {
+        v.text(empty, .{ dim: true })
         return
     }
     let quiet = v.theme().quiet.foreground
     let ink = v.theme().text.foreground
-    v.text("Volumes no container uses", .{ dim: true })
-    let cols: Vec<tui.kit.TableCol> = [
-        .{ title: "VOLUME", width: .Fill },
-        .{ title: "SIZE", width: .Fixed(10), align: .End },
-    ]
-    tui.kit.table_header(mut v, "vol_head", cols, s.vol_table, 1)
-    let (from, to) = s.vol_table.visible_bounds(d.unused.len(), volume_rows(s))
+    v.text(heading, .{ dim: true })
+    tui.kit.table_header(mut v, "unused_head", cols, table, 1)
+    let (from, to) = table.visible_bounds(count, volume_rows(s))
     for i in from..to {
-        let vol = d.unused[i]
+        let (name, about) = row(i)
         v.indexed(i) { mut v =>
-            v.row_keyed("vol", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: i == s.vol_table.selected }) { mut v =>
-                tui.kit.table_cell(mut v, one_line(vol.name), cols[0], ink, 0)
-                tui.kit.table_cell(mut v, bdock.docker.size_text(vol.bytes), cols[1], quiet, 0)
+            v.row_keyed("unused", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: i == table.selected }) { mut v =>
+                tui.kit.table_cell(mut v, one_line(name), cols[0], ink, 0)
+                tui.kit.table_cell(mut v, one_line(about), cols[1], quiet, 0)
             }
         }
     }
 }
 
-/// The images no container uses, below the totals; laid out like the volumes.
-fn draw_images(s: State, d: bdock.docker.Disk, mut v: tui.View<Msg>) {
-    if d.unused_images.is_empty() {
-        v.text("Every image is used by a container.", .{ dim: true })
-        return
-    }
-    let quiet = v.theme().quiet.foreground
-    let ink = v.theme().text.foreground
-    v.text("Images no container uses", .{ dim: true })
-    let cols: Vec<tui.kit.TableCol> = [
-        .{ title: "IMAGE", width: .Fill },
-        .{ title: "SIZE", width: .Fixed(10), align: .End },
-    ]
-    tui.kit.table_header(mut v, "img_head", cols, s.img_table, 1)
-    let (from, to) = s.img_table.visible_bounds(d.unused_images.len(), volume_rows(s))
-    for i in from..to {
-        let img = d.unused_images[i]
-        v.indexed(i) { mut v =>
-            v.row_keyed("img", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: i == s.img_table.selected }) { mut v =>
-                tui.kit.table_cell(mut v, one_line(img.name), cols[0], ink, 0)
-                tui.kit.table_cell(mut v, bdock.docker.size_text(img.bytes), cols[1], quiet, 0)
-            }
-        }
-    }
-}
-
-/// The volume rows that fit on the disk screen: the list's rows and its header's row, less the four
-/// totals, the blank line, the heading and the volumes' header. At least one.
+/// The volume, image or network rows that fit on the disk screen: the list's rows and its header's row,
+/// less the four totals, the blank line, the heading and the tab's own header. At least one.
 fn volume_rows(s: State) -> u64 {
     if s.rows > 7 { s.rows - 6 } else { 1 }
 }
 
-/// How many volumes no container uses, as last measured.
-fn unused_count(s: State) -> u64 {
-    if s.disk is .Some(d) { d.unused.len() } else { 0 }
-}
-
-/// How many images no container uses, as last measured.
-fn unused_image_count(s: State) -> u64 {
-    if s.disk is .Some(d) { d.unused_images.len() } else { 0 }
+/// How many rows `tab` of the disk screen has, as last measured.
+fn unused_count(s: State, tab: DiskTab) -> u64 {
+    let .Some(d) = s.disk else { return 0 }
+    match tab {
+        .Volumes => d.unused.len(),
+        .Images => d.unused_images.len(),
+        .Networks => d.unused_networks.len(),
+    }
 }
 
 // ---- Pages of labeled lines: the details and the keys
@@ -511,17 +688,17 @@ pub fn help_lines(screen: Screen, cols: u64) -> Vec<Line> {
             ("Up, Down", "Choose a container"),
             ("Enter, L", "Follow its logs, or those of its whole project together"),
             ("i", "Show its details, such as why it stopped or is unhealthy"),
-            ("s", "Start it, or stop it after asking"),
-            ("r", "Restart it, after asking"),
+            ("s, r", "Start or stop it, or restart it. Stop and restart ask first"),
             ("Del", "Remove it once it is stopped, after asking"),
             ("x", "Open a shell in it. Type exit to come back"),
-            ("o", "Open its published port in your Windows browser"),
+            ("o", "Open its published port in your browser"),
             ("S", "Stop its whole project after asking, or start a stopped one"),
             ("A", "Start the stopped rest of its project, after asking"),
             ("R", "Restart its whole project, after asking"),
             ("D", "Remove its whole project once it is stopped, after asking"),
             ("/", "Find containers by name, image or project"),
             ("f", "Show only running containers, then only stopped ones, then all"),
+            ("b", "Sort by CPU, then memory, then status, then project again"),
             ("d", "Show disk use, and clean up"),
             ("Esc", "Clear the message, then show all containers again"),
         ],
@@ -531,13 +708,17 @@ pub fn help_lines(screen: Screen, cols: u64) -> Vec<Line> {
             ("End", "Follow new lines again"),
             ("/", "Find text in the last 500 lines"),
             ("n, N", "Go to the next older or newer line with it"),
-            ("c", "Copy these lines, up to 500, to the Windows clipboard"),
-            ("Esc", "End the search, then go back to the list"),
+            ("f", "Show only the lines with it, or all lines again"),
+            ("w", "Wrap long lines, or cut them off again"),
+            ("t", "Show or hide the time of each line, in UTC"),
+            ("c", "Copy the lines, up to 500, to the clipboard. With f, only those"),
+            ("Esc", "Show all lines, end the search, then go back to the list"),
         ],
         .Disk => [
-            ("Up, Down", "Choose a volume or image"),
+            ("Up, Down", "Choose a volume, image or network"),
             ("v", "Show the volumes no container uses"),
             ("i", "Show the images no container uses"),
+            ("n", "Show the networks no container uses"),
             ("Del", "Remove the chosen one, after asking"),
             ("p", "Clean up untagged images and build cache, after asking"),
             ("Esc", "Go back to the list"),
@@ -641,8 +822,42 @@ fn hints_fit(s: State, down: bool, more: Extras) -> bool {
     hints_width(list_hints(s, down, more)) + 2 <= s.cols
 }
 
+/// The hints of the log screen. Those that a narrow screen leaves out still work, and `?` names them.
+fn log_hints(s: State) -> Vec<tui.kit.KeyHint> {
+    if s.finding { return [hint("enter", "find"), hint("esc", "cancel")] }
+    if s.log_only {
+        return [
+            hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("end", "follow"),
+            hint("c", "copy"), hint("esc", "all lines"), hint("?", "keys"), hint("q", "quit"),
+        ]
+    }
+    if !s.find.is_empty() {
+        let keys: Vec<tui.kit.KeyHint> = [hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("f", "filter")]
+        let rest: Vec<tui.kit.KeyHint> = [hint("c", "copy"), hint("esc", "end search"), hint("?", "keys"), hint("q", "quit")]
+        return with_extra(s, keys, hint("end", "follow"), rest)
+    }
+    let keys: Vec<tui.kit.KeyHint> = [
+        hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("c", "copy"), hint("w", "wrap"),
+    ]
+    with_extra(s, keys, hint("t", "times"), [hint("esc", "back"), hint("?", "keys"), hint("q", "quit")])
+}
+
+/// `keys` and `rest`, with `extra` between them if all of it fits on the screen.
+fn with_extra(
+    s: State, keys: Vec<tui.kit.KeyHint>, extra: tui.kit.KeyHint, rest: Vec<tui.kit.KeyHint>,
+) -> Vec<tui.kit.KeyHint> {
+    let all = keys.clone()
+    all.push(extra.clone())
+    for k in rest { all.push(k.clone()) }
+    if hints_width(all) + 2 <= s.cols { return all }
+    let less = keys.clone()
+    for k in rest { less.push(k.clone()) }
+    less
+}
+
 fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
+    if s.ports is .Some(_) { return [hint("enter", "open"), hint("1-9", "open"), hint("esc", "cancel")] }
     if s.help {
         let keys: Vec<tui.kit.KeyHint> = []
         if help_lines(s.screen, s.cols).len() > page_rows(s) { keys.push(hint("arrows", "scroll")) }
@@ -667,28 +882,13 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
             more.web = web && hints_fit(s, down, with_web)
             list_hints(s, down, more)
         }
-        .Logs => if s.finding {
-            [hint("enter", "find"), hint("esc", "cancel")]
-        } else if !s.find.is_empty() {
-            [
-                hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("end", "follow"),
-                hint("c", "copy"), hint("esc", "end search"), hint("?", "keys"), hint("q", "quit"),
-            ]
-        } else {
-            [
-                hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("c", "copy"),
-                hint("esc", "back"), hint("?", "keys"), hint("q", "quit"),
-            ]
-        },
+        .Logs => log_hints(s),
         .Disk => {
             let keys: Vec<tui.kit.KeyHint> = []
-            if s.disk_images {
-                if unused_image_count(s) > 0 { keys.push(hint("del", "remove image")) }
-                keys.push(hint("v", "volumes"))
-            } else {
-                if unused_count(s) > 0 { keys.push(hint("del", "remove volume")) }
-                keys.push(hint("i", "images"))
-            }
+            if unused_count(s, s.disk_tab) > 0 { keys.push(hint("del", "remove")) }
+            if s.disk_tab != .Volumes { keys.push(hint("v", "volumes")) }
+            if s.disk_tab != .Images { keys.push(hint("i", "images")) }
+            if s.disk_tab != .Networks { keys.push(hint("n", "networks")) }
             keys.push(hint("p", "clean up"))
             keys.push(hint("esc", "back"))
             keys.push(hint("?", "keys"))
@@ -706,13 +906,21 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     }
 }
 
+/// The log lines on the screen and off it, without those that `log_only` hides.
+fn only_lines(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in s.log_rows { if r.from == 0 { out.push(r.line) } }
+    out
+}
+
 fn title(s: State) -> str {
     if s.help { return "Keys  (bdock $VERSION)" }
     match s.screen {
         .List => {
             let up: u64 = 0
             for c in s.items { if c.running() { up += 1 } }
-            let text = "Containers  $up running, ${s.items.len()} total"
+            let by = match s.sort { .Project => "", .Cpu => ", by CPU", .Memory => ", by memory", .Status => ", by status" }
+            let text = "Containers  $up running, ${s.items.len()} total$by"
             if !filtered(s) { return text }
             let what: Vec<str> = []
             if s.show is .Running { what.push("running") }
@@ -723,7 +931,12 @@ fn title(s: State) -> str {
         .Logs => {
             let doing = if s.log_up == 0 { "following" } else { "paused" }
             let missed = if s.log_missed.is_empty() { "" } else { ", could not read ${s.log_missed}" }
-            "Logs  ${s.log_name}  ($doing$missed)"
+            let only = ""
+            if s.log_only {
+                let n = only_lines(s).len()
+                only = ", only ${if n == 1 { "1 line" } else { "$n lines" }} with ${one_line(s.find)}"
+            }
+            "Logs  ${s.log_name}  ($doing$only$missed)"
         }
         .Disk => "Disk use",
         .Details => "Details  ${s.detail_name}",
@@ -783,6 +996,11 @@ fn question(job: Job) -> (str, str, str) {
             "Deletes this image from this computer. No container uses it now. You can pull or build it again later, which can take a while.",
             "Remove",
         ),
+        .Network { name, .. } => (
+            "Remove network ${one_line(name)}?",
+            "Deletes this network. No container uses it now, not even a stopped one. Compose makes its own again the next time you run its up; one you made yourself you have to make again.",
+            "Remove",
+        ),
         .Prune => (
             "Clean up Docker?",
             "Deletes untagged images that no container uses, and build cache. Containers, networks and volumes are kept. This cannot be undone.",
@@ -833,6 +1051,26 @@ fn note_lines(s: State, h: u64) -> Vec<str> {
     lines
 }
 
+/// The ports that fit in the picker, inside its border and title. At least one.
+fn port_rows(s: State) -> u64 { if s.rows > 4 { s.rows - 4 } else { 1 } }
+
+/// The dialog that asks which of a container's ports to open.
+fn draw_ports(s: State, pick: PortPick, mut v: tui.View<Msg>) {
+    tui.kit.modal(mut v, "ports", "Open which port of ${pick.name}?", .{ width: .Fixed(44) }) { mut v =>
+        let (from, to) = pick.table.visible_bounds(pick.ports.len(), port_rows(s))
+        for i in from..to {
+            v.indexed(i) { mut v =>
+                v.row_keyed("port", .{ width: .Fill, height: .Fixed(1), gap: 1, selected: i == pick.table.selected }) { mut v =>
+                    // Only the first nine have a key.
+                    v.text(if i < 9 { "${i + 1}" } else { "" }, .{ width: .Fixed(2), dim: true })
+                    v.text(web_url(pick.ports[i]), .{ width: .Fill })
+                }
+                v.on_click(.OpenPort(i))
+            }
+        }
+    }
+}
+
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     // One column of padding on each side.
     let w = v.width().to_u64()
@@ -842,10 +1080,21 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     let note = note_lines(s, h)
     let taken = 6 + std.num.max(note.len(), 1)
     s.rows = if h > taken + 1 { h - taken } else { 1 }
+    if s.screen is .Logs && s.log_laid != log_text_cols(s) {
+        let hold = held(s)
+        lay_out(mut s, hold)
+    }
     // A longer note leaves fewer rows, and the selected container must stay among them.
     s.table.clamp(s.view.len(), s.rows)
-    s.vol_table.clamp(unused_count(s), volume_rows(s))
-    s.img_table.clamp(unused_image_count(s), volume_rows(s))
+    s.vol_table.clamp(unused_count(s, .Volumes), volume_rows(s))
+    s.img_table.clamp(unused_count(s, .Images), volume_rows(s))
+    s.net_table.clamp(unused_count(s, .Networks), volume_rows(s))
+    let fit = port_rows(s)
+    if std.mem.take(mut s.ports) is .Some(pick) {
+        let table = pick.table
+        table.clamp(pick.ports.len(), fit)
+        s.ports = .Some(PortPick { name: pick.name, ports: pick.ports, table })
+    }
     let danger = v.theme().danger.foreground
     let good = v.theme().ok.foreground
     v.col(.{ width: .Fill, height: .Fill, padding: .xy(1, 0) }) { mut v =>
@@ -878,6 +1127,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             let (head, body, ok) = question(job)
             tui.kit.confirm_dialog(mut v, "confirm", head, body, .Yes, .No, .{ ok_label: ok, width: .Fixed(56) })
         }
+        if s.ports is .Some(pick) { draw_ports(s, pick, mut v) }
     }
 }
 
@@ -903,10 +1153,42 @@ fn shows(s: State, c: bdock.docker.Container) -> bool {
         || find_in(c.project, s.list_find, 0) is .Some(_)
 }
 
-/// Fills `view` from `items`, and keeps the same container selected when the list changes around it.
+/// Where `c` goes in the list: higher ones come first, and equal ones stay in the order of `items`.
+/// For CPU and memory, the first number is 0 without a reading, so that a reading of 0 still comes
+/// before none. For the status, trouble comes first.
+fn weight(s: State, c: bdock.docker.Container) -> (u64, u64) {
+    match s.sort {
+        .Project => (0, 0),
+        .Status => {
+            if c.unhealthy() { return (7, 0) }
+            let rank: u64 = match c.state {
+                "restarting" => 6,
+                "dead" => 5,
+                "paused" => 4,
+                "running" => 3,
+                "created" => 2,
+                "exited" => 1,
+                _ => 0,
+            }
+            (rank, 0)
+        }
+        .Cpu | .Memory => {
+            if !c.running() { return (0, 0) }
+            for l in s.loads {
+                if l.id != c.id { continue }
+                if s.sort is .Memory { return (1, l.memory) }
+                return if l.cpu is .Some(t) { (1, t) } else { (0, 0) }
+            }
+            (0, 0)
+        }
+    }
+}
+
+/// Fills `view` from `items` in the order of `sort`, and keeps the same container selected when the list changes around it.
 fn refilter(mut s: State) {
     let next: Vec<bdock.docker.Container> = []
     for c in s.items { if shows(s, c) { next.push(c.clone()) } }
+    if s.sort != .Project { next.sort_by(|a, b| std.Ord.cmp(weight(s, b), weight(s, a))) }
     if !s.lost && s.table.selected < s.view.len() {
         let id = s.view[s.table.selected].id.clone()
         s.lost = true
@@ -946,11 +1228,14 @@ fn open_logs(mut s: State, id: str, project: str, name: str) {
     s.log_project = project.clone()
     s.log_name = one_line(name)
     s.log_lines = []
+    s.log_times = []
     s.log_keys = []
+    s.log_rows = []
     s.log_missed = ""
     s.log_up = 0
     s.log_left = 0
     s.find = ""
+    s.log_only = false
     let watch = log_watch(s)
     go(mut s, .Logs, move watch)
 }
@@ -960,27 +1245,31 @@ fn show_project_logs(mut s: State, logs: bdock.docker.ProjectLogs) {
     let wide: u64 = 0
     for l in logs.lines { wide = std.num.max(wide, std.text.str_width(one_line(l.name))) }
     let fresh: Vec<str> = []
+    let times: Vec<str> = []
     let keys: Vec<str> = []
     for l in logs.lines {
         let name = one_line(l.name)
         while std.text.str_width(name) < wide { name = "$name " }
         fresh.push("$name | ${terminal.sanitize(l.text)}")
+        times.push(l.at.clone())
         // Two lines of one container can have the same time.
         let id = "${l.at} ${l.name}"
         if !keys.is_empty() && keys[keys.len() - 1].starts_with(id) { id = "${keys[keys.len() - 1]}+" }
         keys.push(id)
     }
     // Hold the view and the search on their lines, wherever new ones arrive.
-    if s.log_up > 0 && s.log_up < s.log_keys.len() && !keys.is_empty() {
-        let last = moved_to(s.log_keys, keys, s.log_keys.len() - 1 - s.log_up)
-        let most = if keys.len() > s.rows { keys.len() - s.rows } else { 0 }
-        s.log_up = std.num.min(keys.len() - 1 - last, most)
+    let hold = held(s)
+    if hold is .Some((line, byte)) {
+        let now = moved_to(s.log_keys, keys, line)
+        let same = now < keys.len() && keys[now] == s.log_keys[line]
+        hold = .Some((now, if same { byte } else { 0 }))
     }
     if !s.find.is_empty() { s.find_at = moved_to(s.log_keys, keys, s.find_at) }
     s.log_lines = fresh
+    s.log_times = times
     s.log_keys = keys
     s.log_missed = one_line(std.text.join(logs.missed, ", "))
-    s.log_left = std.num.min(s.log_left, most_left(s))
+    lay_out(mut s, hold)
 }
 
 pub fn update(mut s: State, move msg: Msg) -> tui.Action {
@@ -994,19 +1283,23 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
         .Logged { id, lines } => {
             if id == s.log_id {
                 let fresh: Vec<str> = []
-                for l in lines { fresh.push(terminal.sanitize(l)) }
-                // Hold the view still while scrolled up, even though lines arrive below it.
-                if s.log_up > 0 {
-                    let most = if fresh.len() > s.rows { fresh.len() - s.rows } else { 0 }
-                    s.log_up = std.num.min(s.log_up + grown(s.log_lines, fresh), most)
+                let times: Vec<str> = []
+                for l in bdock.docker.stamped("", lines) {
+                    fresh.push(terminal.sanitize(l.text))
+                    times.push(l.at.clone())
                 }
-                // Keep the search on its line, which moves up as older ones drop off the start.
-                if !s.find.is_empty() {
-                    let dropped = s.log_lines.len() + grown(s.log_lines, fresh) - fresh.len()
-                    s.find_at = if s.find_at > dropped { s.find_at - dropped } else { 0 }
+                // Hold the view and the search on their lines, which move up as older ones drop off
+                // the start.
+                let dropped = s.log_keys.len() + grown(s.log_keys, lines) - lines.len()
+                let hold = held(s)
+                if hold is .Some((line, byte)) {
+                    hold = .Some(if line >= dropped { (line - dropped, byte) } else { (0, 0) })
                 }
+                if !s.find.is_empty() { s.find_at = if s.find_at > dropped { s.find_at - dropped } else { 0 } }
                 s.log_lines = fresh
-                s.log_left = std.num.min(s.log_left, most_left(s))
+                s.log_times = times
+                s.log_keys = lines
+                lay_out(mut s, hold)
             }
             if s.screen != .Disk { s.offline = "" }
         }
@@ -1018,8 +1311,12 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             if id == s.detail_id { s.details = .Some(details) }
             if s.screen != .Disk { s.offline = "" }
         }
-        // Only stored: a reading never moves the selection or changes the offline message.
-        .Loaded(loads) => s.loads = loads,
+        // A reading may reorder the list, but the same container stays selected, or lost. It never
+        // changes the offline message.
+        .Loaded(loads) => {
+            s.loads = loads
+            if s.sort is .Cpu || s.sort is .Memory { refilter(mut s) }
+        }
         .Measured(disk) => {
             // Keep the same volume chosen when a new measurement reorders the list; if it has gone,
             // the clamp below keeps the choice in the list.
@@ -1040,6 +1337,15 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
                 if !id.is_empty() && disk.unused_images[i].id == id { s.img_table.selected = i }
             }
             s.img_table.clamp(disk.unused_images.len(), volume_rows(s))
+            // And for the chosen network, by id too: two networks can have the same name.
+            let net = ""
+            if s.disk is .Some(old) && s.net_table.selected < old.unused_networks.len() {
+                net = old.unused_networks[s.net_table.selected].id.clone()
+            }
+            for i in 0..disk.unused_networks.len() {
+                if !net.is_empty() && disk.unused_networks[i].id == net { s.net_table.selected = i }
+            }
+            s.net_table.clamp(disk.unused_networks.len(), volume_rows(s))
             s.disk = .Some(disk)
             if s.screen is .Disk { s.offline = "" }
         }
@@ -1070,6 +1376,7 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             s.lost = false
             s.table.select(at, s.view.len(), s.rows)
         }
+        .OpenPort(at) => open_port(mut s, at),
         .Yes => answer_yes(mut s),
         .No => s.ask = .None,
     }
@@ -1096,25 +1403,29 @@ fn nearest(s: State, from: u64, older: bool) -> Option<u64> {
 /// Puts the search on line `at` and scrolls there.
 fn show_found(mut s: State, at: u64) {
     s.find_at = at
-    let total = s.log_lines.len()
+    let pos = find_in(s.log_lines[at], s.find, 0) ?? 0
+    // A line can take more rows than the screen has, so go to the row its first match is on.
+    let row = row_at(s, at, pos)
+    let total = s.log_rows.len()
     let most = if total > s.rows { total - s.rows } else { 0 }
     let (from, to) = log_window(total, s.rows, s.log_up)
-    if at < from || at >= to {
-        let end = std.num.min(at + s.rows / 2 + 1, total)
+    if row < from || row >= to {
+        let end = std.num.min(row + s.rows / 2 + 1, total)
         s.log_up = std.num.min(total - end, most)
     }
-    // Following would soon push the line off the screen, so pause, unless that hides the line itself.
-    if s.log_up == 0 && most > 0 && at + 1 < total { s.log_up = 1 }
-    let line = s.log_lines[at]
-    let pos = find_in(line, s.find, 0) ?? 0
-    let left = std.text.str_width(line[0..pos])
-    let right = left + std.text.str_width(s.find)
-    if left < s.log_left || right > s.log_left + s.cols {
-        s.log_left = if right <= s.cols { 0 } else { std.num.min(left - std.num.min(left, s.cols / 3), most_left(s)) }
+    // Following would soon push the row off the screen, so pause, unless that hides the row itself.
+    if s.log_up == 0 && most > 0 && row + 1 < total { s.log_up = 1 }
+    if !s.log_wrap {
+        let room = log_text_cols(s)
+        let left = std.text.str_width(s.log_lines[at][0..pos])
+        let right = left + std.text.str_width(s.find)
+        if left < s.log_left || right > s.log_left + room {
+            s.log_left = if right <= room { 0 } else { std.num.min(left - std.num.min(left, room / 3), most_left(s)) }
+        }
     }
     let nth: u64 = 0
     let count: u64 = 0
-    for i in 0..total {
+    for i in 0..s.log_lines.len() {
         if find_in(s.log_lines[i], s.find, 0) is .Some(_) {
             count += 1
             if i <= at { nth += 1 }
@@ -1123,22 +1434,36 @@ fn show_found(mut s: State, at: u64) {
     say(mut s, "Line $nth of $count with ${s.find}", false)
 }
 
+/// Ends the search, and with it the filter on its lines.
+fn end_search(mut s: State) {
+    let hold = held(s)
+    s.find = ""
+    s.log_only = false
+    lay_out(mut s, hold)
+}
+
 /// Searches for what was typed: first at or above the bottom of the screen, then below it.
 fn start_search(mut s: State) {
     s.finding = false
-    s.find = s.find_text.clone()
     s.note = ""
-    if s.find.is_empty() { return }
-    let (_, to) = log_window(s.log_lines.len(), s.rows, s.log_up)
+    if s.find_text.is_empty() {
+        end_search(mut s)
+        return
+    }
+    let hold = held(s)
+    // While following, the last line counts as the bottom one, even when the filter hides it.
+    let to = if hold is .Some((line, _)) { line + 1 } else { s.log_lines.len() }
+    s.find = s.find_text.clone()
     let hit: Option<u64> = .None
     if to > 0 { hit = nearest(s, to - 1, true) }
     if hit is .None { hit = nearest(s, to, false) }
     if hit is .Some(at) {
+        lay_out(mut s, hold)
         show_found(mut s, at)
         return
     }
     say(mut s, "None of these ${s.log_lines.len()} lines has ${s.find}", true)
-    s.find = ""
+    end_search(mut s)
 }
 
 /// The character `ev` types, if it types one.
@@ -1215,10 +1540,11 @@ fn begin(mut s: State, move job: Job) {
         .Copy { .. } => "Copying...",
         .Volume { name } => "Removing volume $name...",
         .Image { name, .. } => "Removing image $name...",
+        .Network { name, .. } => "Removing network $name...",
     }
     s.busy = true
     s.unfinished = match job {
-        .Act { .. } | .Remove { .. } | .Open { .. } | .Copy { .. } | .Volume { .. } | .Image { .. } => "",
+        .Act { .. } | .Remove { .. } | .Open { .. } | .Copy { .. } | .Volume { .. } | .Image { .. } | .Network { .. } => "",
         .Project { name, .. } | .Group { name, .. } => "working on all of $name",
         .Prune => "cleaning up",
     }
@@ -1235,7 +1561,7 @@ fn request_job(mut s: State, move job: Job) {
     let harmless = match job {
         .Act { verb, .. } => verb == "start",
         .Project { verb, .. } | .Group { verb, .. } => verb == "start",
-        .Remove { .. } | .Prune | .Volume { .. } | .Image { .. } => false,
+        .Remove { .. } | .Prune | .Volume { .. } | .Image { .. } | .Network { .. } => false,
         .Open { .. } | .Copy { .. } => true,
     }
     take_job(mut s, move job, !harmless)
@@ -1293,6 +1619,19 @@ fn remove_image_selected(mut s: State) {
     request_job(mut s, move job)
 }
 
+/// Asks to remove the chosen network on the disk screen. Nothing to do while measuring or without one.
+fn remove_network_selected(mut s: State) {
+    let id = ""
+    let name = ""
+    if s.disk is .Some(d) && s.net_table.selected < d.unused_networks.len() {
+        id = d.unused_networks[s.net_table.selected].id.clone()
+        name = d.unused_networks[s.net_table.selected].name.clone()
+    }
+    if id.is_empty() { return }
+    let job: Job = .Network { id, name }
+    request_job(mut s, move job)
+}
+
 /// The published ports of a `Container.ports` text such as "8080->80, 443" that a browser can open:
 /// only those before `->`, which the host can reach, from lowest to highest and each once. A port
 /// with a protocol after a slash, such as "53->53/udp", is not TCP, which web pages need.
@@ -1318,13 +1657,34 @@ pub fn web_url(port: u64) -> str { "http://localhost:$port" }
 /// The command that asks Windows, from WSL, to open `url` in the default browser.
 pub fn open_argv(url: str) -> Vec<str> { ["explorer.exe", url.clone()] }
 
-/// The note once the lowest of `ports` is open, naming the others. `ports` must not be empty.
-pub fn opened_text(ports: Vec<u64>) -> str {
-    let text = "Opened ${web_url(ports[0])} in your browser"
-    if ports.len() < 2 { return text }
-    let others: Vec<str> = []
-    for i in 1..ports.len() { others.push("${ports[i]}") }
-    "$text (also published: ${std.text.join(others, ", ")})"
+/// The note once `port` is open.
+pub fn opened_text(port: u64) -> str { "Opened ${web_url(port)} in your browser" }
+
+/// The commands that can put text on the clipboard, in the order to try them: Windows' own, which
+/// only WSL has, then those for the desktop.
+pub fn copy_tools(d: Desk) -> Vec<Vec<str>> {
+    let tools: Vec<Vec<str>> = [["clip.exe"]]
+    if d.wayland { tools.push(["wl-copy"]) }
+    if d.x11 {
+        tools.push(["xclip", "-selection", "clipboard"])
+        tools.push(["xsel", "--clipboard", "--input"])
+    }
+    tools
+}
+
+/// Why copying found no tool at all, tailored to what desktop is available.
+pub fn missing_copy_tool(d: Desk) -> str {
+    if !d.wayland && !d.x11 { return "no desktop to copy to" }
+    if d.wayland && !d.x11 { return "no clipboard tool found. Install wl-clipboard" }
+    if !d.wayland && d.x11 { return "no clipboard tool found. Install xclip or xsel" }
+    "no clipboard tool found. Install wl-clipboard or xclip"
+}
+
+/// `lines` as Linux's clipboard tools read them: UTF-8, each line ending with LF.
+pub fn text_bytes(lines: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in lines { for b in std.bytes.of_str("$line\n") { out.push(b) } }
+    out
 }
 
 /// `lines` as clip.exe reads them: UTF-16, because it takes UTF-8 for the old Windows code page and
@@ -1341,19 +1701,30 @@ pub fn clip_bytes(lines: Vec<str>) -> Vec<u8> {
     out
 }
 
-/// Copies every log line bdock has, not only those on the screen, as they are shown.
+/// Copies every log line bdock has, not only those on the screen, as they are shown: without the
+/// lines that `log_only` hides, with their times if they have them, and never wrapped.
 fn copy_logs(mut s: State) {
-    let n = s.log_lines.len()
+    let lines: Vec<str> = []
+    for i in only_lines(s) {
+        let time = if s.log_stamps { time_text(s.log_times[i]) } else { "" }
+        lines.push(if time.is_empty() { s.log_lines[i].clone() } else { "$time ${s.log_lines[i]}" })
+    }
+    let n = lines.len()
+    if n == 0 && s.log_only {
+        say(mut s, "No line has ${s.find} any more, so there is nothing to copy. Press Esc to show all lines", true)
+        return
+    }
     if n == 0 {
         say(mut s, "There is no output to copy yet", true)
         return
     }
     let what = if n == 1 { "1 line" } else { "$n lines" }
-    let job: Job = .Copy { bytes: clip_bytes(s.log_lines), copied: "Copied $what of ${s.log_name} to the Windows clipboard" }
+    let job: Job = .Copy { lines, copied: "Copied $what of ${s.log_name} to the clipboard" }
     request_job(mut s, move job)
 }
 
-/// Opens the selected container's lowest published port in the browser, if it runs and has one.
+/// Opens the selected container's published port in the browser, if it runs and has one. With more
+/// than one, asks which.
 fn open_selected(mut s: State) {
     if s.table.selected >= s.view.len() { return }
     let c = s.view[s.table.selected]
@@ -1366,8 +1737,47 @@ fn open_selected(mut s: State) {
         say(mut s, "${c.name} publishes no port to open", true)
         return
     }
-    let job: Job = .Open { url: web_url(ports[0]), opened: opened_text(ports) }
-    request_job(mut s, move job)
+    if ports.len() > 1 {
+        if s.busy {
+            say(mut s, "Still working on the last action", true)
+            return
+        }
+        s.ports = .Some(PortPick { name: one_line(c.name), ports })
+        return
+    }
+    request_job(mut s, .Open { url: web_url(ports[0]), opened: opened_text(ports[0]) })
+}
+
+/// Opens row `at` of the port picker and closes it. Does nothing when there is no such row.
+fn open_port(mut s: State, at: u64) {
+    let .Some(pick) = s.ports else { return }
+    if at >= pick.ports.len() { return }
+    let port = pick.ports[at]
+    s.ports = .None
+    request_job(mut s, .Open { url: web_url(port), opened: opened_text(port) })
+}
+
+/// A key while the port picker is open.
+fn on_port_key(mut s: State, ev: terminal.Event) {
+    if is_key(ev, terminal.KEY_ESCAPE) {
+        s.ports = .None
+        return
+    }
+    if is_key(ev, terminal.KEY_ENTER) {
+        if s.ports is .Some(pick) { open_port(mut s, pick.table.selected) }
+        return
+    }
+    // Compared as typed text, because some keyboards need Shift for digits.
+    if typed(ev) is .Some(c) && c >= '1' && c <= '9' {
+        open_port(mut s, (c - '1').to_u64())
+        return
+    }
+    let fit = port_rows(s)
+    if std.mem.take(mut s.ports) is .Some(pick) {
+        let table = pick.table
+        let _ = table.handle_key(ev, pick.ports.len(), fit)
+        s.ports = .Some(PortPick { name: pick.name, ports: pick.ports, table })
+    }
 }
 
 /// Restarts the selected container's whole Compose project, or stops it if any of it is up, or else
@@ -1461,6 +1871,10 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     if s.ask is .Some(_) {
         if is_key(ev, 'y') { answer_yes(mut s) }
         if is_key(ev, terminal.KEY_ESCAPE) || is_key(ev, 'n') { s.ask = .None }
+        return .Redraw
+    }
+    if s.ports is .Some(_) {
+        on_port_key(mut s, ev)
         return .Redraw
     }
     if s.finding {
@@ -1573,7 +1987,8 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             s.disk = .None
             s.vol_table = tui.kit.TableState.new()
             s.img_table = tui.kit.TableState.new()
-            s.disk_images = false
+            s.net_table = tui.kit.TableState.new()
+            s.disk_tab = .Volumes
             go(mut s, .Disk, .Disk)
             return .Redraw
         }
@@ -1592,6 +2007,11 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             set_filter(mut s, next, text)
             return .Redraw
         }
+        if is_key(ev, 'b') {
+            s.sort = match s.sort { .Project => .Cpu, .Cpu => .Memory, .Memory => .Status, .Status => .Project }
+            refilter(mut s)
+            return .Redraw
+        }
         if is_key(ev, terminal.KEY_ESCAPE) && !s.note.is_empty() {
             s.note = ""
             return .Redraw
@@ -1607,10 +2027,17 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         return .None
     }
     if is_key(ev, terminal.KEY_ESCAPE) {
-        // On the logs, the first Escape only ends a search.
-        if s.screen is .Logs && !s.find.is_empty() {
-            s.find = ""
+        // On the logs, Escape first shows all lines again, then ends the search.
+        if s.screen is .Logs && s.log_only {
+            let hold = held(s)
+            s.log_only = false
             s.note = ""
+            lay_out(mut s, hold)
+            return .Redraw
+        }
+        if s.screen is .Logs && !s.find.is_empty() {
+            s.note = ""
+            end_search(mut s)
             return .Redraw
         }
         go(mut s, .List, .List)
@@ -1621,22 +2048,28 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
             request_job(mut s, .Prune)
             return .Redraw
         }
-        if is_key(ev, 'i') || is_key(ev, 'v') {
-            let images = is_key(ev, 'i')
-            if s.disk_images == images { return .None }
-            s.disk_images = images
+        if is_key(ev, 'v') || is_key(ev, 'i') || is_key(ev, 'n') {
+            let tab: DiskTab = if is_key(ev, 'v') { .Volumes } else if is_key(ev, 'i') { .Images } else { .Networks }
+            if s.disk_tab == tab { return .None }
+            s.disk_tab = tab
             return .Redraw
         }
         if is_key(ev, terminal.KEY_DELETE) {
-            if s.disk_images { remove_image_selected(mut s) } else { remove_volume_selected(mut s) }
+            match s.disk_tab {
+                .Volumes => remove_volume_selected(mut s),
+                .Images => remove_image_selected(mut s),
+                .Networks => remove_network_selected(mut s),
+            }
             return .Redraw
         }
-        if s.disk_images {
-            if s.img_table.handle_key(ev, unused_image_count(s), volume_rows(s)) { return .Redraw }
-        } else if s.vol_table.handle_key(ev, unused_count(s), volume_rows(s)) {
-            return .Redraw
+        let count = unused_count(s, s.disk_tab)
+        let rows = volume_rows(s)
+        let moved = match s.disk_tab {
+            .Volumes => s.vol_table.handle_key(ev, count, rows),
+            .Images => s.img_table.handle_key(ev, count, rows),
+            .Networks => s.net_table.handle_key(ev, count, rows),
         }
-        return .None
+        return if moved { .Redraw } else { .None }
     }
     if s.screen is .Details {
         let .Some(top) = scrolled(ev, s.detail_top, detail_count(s), page_rows(s)) else { return .None }
@@ -1651,6 +2084,18 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     }
     if is_key(ev, 'c') {
         copy_logs(mut s)
+        return .Redraw
+    }
+    if is_key(ev, 'f') && s.find.is_empty() {
+        say(mut s, "Search with / first, then f shows only the lines with it", true)
+        return .Redraw
+    }
+    if is_key(ev, 'f') || is_key(ev, 'w') || is_key(ev, 't') {
+        let hold = held(s)
+        if is_key(ev, 'f') { s.log_only = !s.log_only }
+        if is_key(ev, 'w') { s.log_wrap = !s.log_wrap }
+        if is_key(ev, 't') { s.log_stamps = !s.log_stamps }
+        lay_out(mut s, hold)
         return .Redraw
     }
     if !s.find.is_empty() && (is_key(ev, 'n') || is_key(ev, 'N')) {
@@ -1668,7 +2113,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         return .Redraw
     }
-    let total = s.log_lines.len()
+    let total = s.log_rows.len()
     let most = if total > s.rows { total - s.rows } else { 0 }
     let up = s.log_up
     if is_key(ev, terminal.KEY_UP) { up += 1 }
@@ -1679,7 +2124,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     if is_key(ev, terminal.KEY_END) { up = 0 }
     s.log_up = std.num.min(up, most)
     let left = s.log_left
-    let step = s.cols / 2 + 1
+    let step = log_text_cols(s) / 2 + 1
     if is_key(ev, terminal.KEY_RIGHT) { left += step }
     if is_key(ev, terminal.KEY_LEFT) { left = if left > step { left - step } else { 0 } }
     s.log_left = std.num.min(left, most_left(s))
@@ -1707,15 +2152,16 @@ fn measure(sock: str) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock } 
     try { .Measured(bdock.docker.disk(sock)?) } catch { bdock.docker.Failed { message } => .Unmeasured(message) }
 }
 
-/// Asks Windows to open `url`. explorer.exe exits with 1 even when it opened the page, so only
-/// failing to run it counts. Its output is captured, so nothing reaches the screen.
-fn open_page(url: str, opened: str) -> Msg needs { std.sys.Process } {
+/// Opens `url` through Windows, from WSL, or else through the Linux desktop. explorer.exe exits with 1
+/// even when it opened the page, so only failing to run it counts. Its output is captured, so nothing
+/// reaches the screen.
+fn open_page(desk: Desk, url: str, opened: str) -> Msg needs { std.sys.Process } {
     let argv = open_argv(url)
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
     let _ = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, .. } => return if kind is .NotFound {
-            .Problem("Could not open a browser: explorer.exe is missing. Open $url yourself")
+            open_on_desktop(desk, url, opened)
         } else {
             .Problem("Could not open a browser: ${kind.message()}")
         },
@@ -1723,26 +2169,83 @@ fn open_page(url: str, opened: str) -> Msg needs { std.sys.Process } {
     .Done(opened.clone())
 }
 
-/// Gives `bytes` to Windows' own clip.exe, from WSL.
-fn copy_bytes(bytes: Vec<u8>, copied: str) -> Msg needs { std.sys.Process } {
-    let cmd = std.sys.command("clip.exe")
-    cmd.timeout_ns = COPY_PATIENCE_NS
-    let ended = try {
-        let child = std.sys.spawn_stdin(cmd)?
-        // When clip.exe stops reading early, its exit code below says so.
-        let _ = try child.write_all(bytes.view_of())
-        std.sys.PipeChild.close_exit(move child)?
-    } catch {
+/// Opens `url` with xdg-open, which can keep running for as long as the browser it started.
+fn open_on_desktop(desk: Desk, url: str, opened: str) -> Msg needs { std.sys.Process } {
+    // Without a desktop, xdg-open would start a text browser on bdock's own terminal.
+    if !desk.wayland && !desk.x11 && !desk.browser {
+        return .Problem("No desktop to open a browser on. Open $url yourself")
+    }
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, url)
+    // Detached, so that the browser outlives bdock and cannot reach its terminal.
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
         std.sys.IoError { kind, .. } => return if kind is .NotFound {
-            .Problem("Could not copy: clip.exe is missing. bdock can copy only to the Windows clipboard, from WSL")
+            .Problem("Could not open a browser: explorer.exe and xdg-open are both missing. Open $url yourself")
         } else {
-            .Problem("Could not copy: ${kind.message()}")
+            .Problem("Could not open a browser: ${kind.message()}")
         },
     }
-    if ended is .Code(0) { .Done(copied.clone()) } else { .Problem("Could not copy: clip.exe failed") }
+    let wait_err = ""
+    let ended = child.wait_within(OPEN_PATIENCE_NS) catch {
+        std.sys.IoError { kind, .. } => {
+            wait_err = kind.message()
+            .None
+        }
+    }
+    // Lets go of it, whether it has ended or not. This fails only on Windows.
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left),
+    }
+    if !wait_err.is_empty() {
+        return .Problem("Could not open a browser: $wait_err. Open $url yourself")
+    }
+    match ended {
+        .None | .Some(.Code(0)) => .Done(opened.clone()),
+        .Some(.Code(n)) => .Problem("xdg-open could not open a browser (exit code $n). Open $url yourself"),
+        .Some(_) => .Problem("xdg-open was cut off before it opened a browser. Open $url yourself"),
+    }
 }
 
-fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
+/// Gives `lines` to the first clipboard tool that is there and works.
+fn copy_bytes(desk: Desk, lines: Vec<str>, copied: str) -> Msg needs { std.sys.Process } {
+    let why = ""
+    for tool in copy_tools(desk) {
+        let windows = tool[0] == "clip.exe"
+        let bytes = if windows { clip_bytes(lines) } else { text_bytes(lines) }
+        let cmd = std.sys.command(tool[0])
+        for i in 1..tool.len() { std.sys.arg(mut cmd, tool[i]) }
+        // Linux's tools leave a child behind that holds the clipboard. It would keep captured output
+        // open, and waiting for its end would take until the next copy.
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        cmd.timeout_ns = COPY_PATIENCE_NS
+        let ended = try {
+            let child = std.sys.spawn_stdin(cmd)?
+            // When the tool stops reading early, its exit code below says so.
+            let _ = try child.write_all(bytes.view_of())
+            std.sys.PipeChild.close_exit(move child)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue }
+                why = if windows { kind.message() } else { "${tool[0]}: ${kind.message()}" }
+                if windows { break }
+                continue
+            }
+        }
+        if ended is .Code(0) { return .Done(copied.clone()) }
+        why = "${tool[0]} failed"
+        // Under WSL, Windows has the clipboard the user means.
+        if windows { break }
+    }
+    if why.is_empty() { why = missing_copy_tool(desk) }
+    .Problem("Could not copy: $why")
+}
+
+fn work(sock: str, desk: Desk, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
     try {
         match job {
             .Act { verb, id, name } => {
@@ -1762,8 +2265,8 @@ fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.C
                 if verb == "down" { .Done("Removed all of $name") } else { .Done("All of $name: $verb finished") }
             }
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
-            .Open { url, opened } => open_page(url, opened),
-            .Copy { bytes, copied } => copy_bytes(bytes, copied),
+            .Open { url, opened } => open_page(desk, url, opened),
+            .Copy { lines, copied } => copy_bytes(desk, lines, copied),
             .Volume { name } => {
                 bdock.docker.remove_volume(sock, name)?
                 .Done("Removed volume $name")
@@ -1771,6 +2274,10 @@ fn work(sock: str, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.C
             .Image { id, name } => {
                 bdock.docker.remove_image(sock, id)?
                 .Done("Removed image $name")
+            }
+            .Network { id, name } => {
+                bdock.docker.remove_network(sock, id, name)?
+                .Done("Removed network $name")
             }
         }
     } catch { bdock.docker.Failed { message } => .Problem(message) }
@@ -1831,11 +2338,11 @@ fn refresher(
 }
 
 fn worker(
-    sock: str, jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+    sock: str, desk: Desk, jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
 ) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
     while true {
         let job = jobs.recv() catch { _ => return }
-        if inbox.send(work(sock, job)) is .Err(_) { return }
+        if inbox.send(work(sock, desk, job)) is .Err(_) { return }
         let _ = waker.wake()
     }
 }
@@ -1960,6 +2467,9 @@ fn run_screens(sock: str) -> u8
         std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     let config = tui.RunConfig { title: "bdock" }
+    let desk = desk_from(
+        std.sys.Env.var("WAYLAND_DISPLAY") ?? "", std.sys.Env.var("DISPLAY") ?? "", std.sys.Env.var("BROWSER") ?? "",
+    )
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(64)
@@ -1975,7 +2485,7 @@ fn run_screens(sock: str) -> u8
     let status: i32 = 0
     scope {
         let a = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { refresher(sock, watches, inbox, waker) } }
-        let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { worker(sock, jobs, inbox, waker) } }
+        let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { worker(sock, desk, jobs, inbox, waker) } }
         let c = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { measurer(sock, measures, inbox, waker) } }
         // The background tasks and their channels outlive each run of the screen, which keeps the
         // selection, notes and readings. tui wants a new Runtime for every run.

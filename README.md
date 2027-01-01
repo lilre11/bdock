@@ -69,14 +69,18 @@ commands, which often hold passwords.
 | `D` | Remove its whole Compose project for good, after asking: its containers and the networks Compose made. All of it has to be stopped, and volumes and images are kept |
 | Del | Remove it for good, after asking. It has to be stopped, and its volumes are kept |
 | `x` | Open a shell in it: bash if it has one, otherwise sh. Type exit to come back |
-| `o` | Open its published port in your Windows browser, at http://localhost. With more than one, the lowest. UDP ports don't count |
+| `o` | Open its published port in your browser, at http://localhost. With more than one, choose which: Enter opens the chosen one, and `1` to `9` open one at once. UDP ports don't count |
 | `i` | Show its details, such as why it stopped or is unhealthy |
 | `/` | Find containers by name, image or project. The list narrows as you type; Enter keeps it that way and Esc shows all again |
 | `f` | Show only running containers, then only stopped ones, then all |
+| `b` | Sort containers by CPU, then memory, then status, then back to project |
 | Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
 | `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
-| `c` | In the logs, copy the last 500 lines to the Windows clipboard, not only those on the screen |
-| `d` | Show disk use, and the volumes no container uses; `i` shows such images instead and `v` the volumes again. Then `p` cleans up and Del removes the chosen volume or image, each after asking |
+| `f` | In the logs, after a search, show only the lines with that text. New ones keep arriving. `f` again or Esc shows all lines |
+| `w` | In the logs, wrap long lines onto the next rows, or cut them off again |
+| `t` | In the logs, show or hide the time of each line, in UTC |
+| `c` | In the logs, copy the last 500 lines to the clipboard, not only those on the screen. After `f` it copies only the lines with the text, and after `t` each with its time |
+| `d` | Show disk use, and the volumes no container uses; `i` shows such images instead, `n` such networks and `v` the volumes again. Then `p` cleans up and Del removes the chosen volume, image or network, each after asking |
 | `?` | Show the keys of the current screen |
 | Esc, `q` | Go back, quit |
 
@@ -84,9 +88,11 @@ The shell and the project keys run the `docker` command, which `setup.sh` instal
 as bdock. If the shell could not open, the note at the bottom says so with docker's exit code. The
 project keys also need Docker Compose, which it installs too. They work without the
 compose file and follow its start order. As with `docker compose`, starting or restarting a project
-also runs its finished one-off containers again. `o` and `c`
-use Windows' own `explorer.exe` and `clip.exe`, so they need WSL. Elsewhere the note for `o` shows the
-address to open yourself.
+also runs its finished one-off containers again.
+
+Under WSL, `o` and `c` use Windows' own `explorer.exe` and `clip.exe`. On a Linux desktop, `o` uses
+`xdg-open`, and `c` uses `wl-copy` (from `wl-clipboard`) on Wayland, or `xclip` or `xsel` on X11.
+Without a desktop, the note for `o` shows the address to open yourself.
 
 Some tools give their containers only Compose's project label, so `docker compose` can't find them.
 bdock still groups them, and there `S`, `A`, `R` and `D` act on each container directly, A to Z by name,
@@ -106,7 +112,8 @@ Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
   a finished Compose project's containers and networks, stop it with `S` and press `D`. Volumes are
   never cleaned up in bulk: on the disk screen, Del removes one you no longer need, such as one left by
   a project you removed with `D`. Tagged images aren't cleaned up either: press `i` on the disk screen
-  to see the ones no container uses, largest first, and Del removes one.
+  to see the ones no container uses, largest first, and Del removes one. Press `n` there for the
+  networks no container uses, not even a stopped one, and Del removes one of those.
 - **Docker access is powerful.** Anyone in the `docker` group effectively has root inside that Ubuntu, and
   Ubuntu can normally reach your Windows files. This is true of any Docker setup like this one. Only run
   images you trust.
