@@ -276,6 +276,75 @@ test "unused images are largest first, then by name, and a null list means none"
     assert f.unused_images.is_empty()
 }
 
+fn id_of(name: str) -> str { "${name}_0123456789abcdef" }
+
+/// A `/networks` reply with a plain bridge network for each of `names`, its id from `id_of`.
+fn nets_json(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for name in names {
+        out.push("{\"Id\":\"${id_of(name)}\",\"Name\":\"$name\",\"Driver\":\"bridge\",\"Scope\":\"local\",\"Ingress\":false,\"ConfigOnly\":false}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The names of the unused ones of the networks `names`, when `/system/df` lists the containers `list`.
+fn free_nets(names: Vec<str>, list: str) -> str fails { Failed } {
+    let free: Vec<str> = []
+    for n in unused_networks(b(nets_json(names)).view_of(), b("{\"Containers\":$list}").view_of())? { free.push(n.name.clone()) }
+    std.text.join(free, " ")
+}
+
+test "offers no built-in, swarm, ingress or config-only network" {
+    let json = """
+        [{"Id":"1","Name":"bridge","Driver":"bridge","Scope":"local","Ingress":false,"ConfigOnly":false},{"Id":"2","Name":"host","Driver":"host","Scope":"local","Ingress":false,"ConfigOnly":false},{"Id":"3","Name":"none","Driver":"null","Scope":"local","Ingress":false,"ConfigOnly":false},{"Id":"4","Name":"docker_gwbridge","Driver":"bridge","Scope":"local","Ingress":false,"ConfigOnly":false},{"Id":"5","Name":"over","Driver":"overlay","Scope":"swarm","Ingress":false,"ConfigOnly":false},{"Id":"6","Name":"in","Driver":"overlay","Scope":"local","Ingress":true,"ConfigOnly":false},{"Id":"7","Name":"conf","Driver":"null","Scope":"local","Ingress":false,"ConfigOnly":true},{"Id":"8","Name":"odd","Driver":"bridge","Scope":"local"},{"Id":"9","Name":"mine","Driver":"macvlan","Scope":"local","Ingress":false,"ConfigOnly":false}]
+        """
+    let nets = unused_networks(b(json).view_of(), b("{\"Containers\":[]}").view_of())?
+    assert nets.len() == 1
+    assert nets[0].id == "9" && nets[0].name == "mine" && nets[0].driver == "macvlan"
+}
+
+test "a stopped or never started container keeps its network" {
+    let list = """
+        [{"State":"exited","HostConfig":{"NetworkMode":"x"},"NetworkSettings":{"Networks":{"alias":{"NetworkID":"shop_0123456789abcdef"}}}},{"State":"created","NetworkSettings":{"Networks":{"blog":{"NetworkID":""}}}}]
+        """
+    assert free_nets(["shop", "blog", "free"], list)? == "free"
+}
+
+test "a container can name its network by id, short id or only its network mode" {
+    let list = """
+        [{"NetworkSettings":{"Networks":{"aa_012345678":{"NetworkID":""}}}},{"NetworkSettings":{"Networks":{"bb_0123456789abcdef":{}}}},{"HostConfig":{"NetworkMode":"cc"},"NetworkSettings":{"Networks":{}}},{"HostConfig":{"NetworkMode":"dd_012345678"},"NetworkSettings":{"Networks":null}},{"HostConfig":{"NetworkMode":"ee_01234567"},"NetworkSettings":{"Networks":{}}}]
+        """
+    // The last one's 11 characters are too few to count as an id.
+    assert free_nets(["aa", "bb", "cc", "dd", "ee"], list)? == "ee"
+}
+
+test "offers no network when a container does not say which it uses" {
+    for list in [
+        "[{\"Id\":\"a\"}]", "[{\"NetworkSettings\":null}]", "[{\"NetworkSettings\":{}}]",
+        "[{\"NetworkSettings\":{\"Networks\":7}}]", "[7]", "{}", "\"x\"",
+    ] {
+        assert free_nets(["free"], list)? == ""
+        assert network_taken(b(list).view_of(), id_of("free"), "free")
+    }
+    let none = unused_networks(b(nets_json(["free"])).view_of(), b("{}").view_of())?
+    assert none.is_empty()
+}
+
+test "unused networks are A to Z, and a null container list means none are used" {
+    assert free_nets(["web", "api", "shop"], "null")? == "api shop web"
+    assert free_nets(["web", "api", "shop"], "[]")? == "api shop web"
+}
+
+test "a network is taken once any container in the list refers to it" {
+    let list = """
+        [{"State":"running","HostConfig":{"NetworkMode":"bridge"},"NetworkSettings":{"Networks":{"bridge":{"NetworkID":"b1"}}}},{"State":"created","HostConfig":{"NetworkMode":"shop"},"NetworkSettings":{"Networks":{"shop":{"NetworkID":""}}}}]
+        """
+    assert network_taken(b(list).view_of(), id_of("shop"), "shop")
+    assert !network_taken(b(list).view_of(), id_of("blog"), "blog")
+    assert !network_taken(b("[]").view_of(), id_of("shop"), "shop")
+    assert network_taken(b("not json").view_of(), id_of("shop"), "shop")
+}
+
 test "Compose can see a container only by its config-hash label" {
     let json = """
         [{"Id":"a","Names":["/shop-web-1"],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.config-hash":"9f1c","com.docker.compose.service":"web"}},{"Id":"b","Names":["/supabase_db_cloud"],"Labels":{"com.docker.compose.project":"cloud","com.supabase.cli.project":"cloud","com.supabase.cli.workdir":"/home/u/cloud"}},{"Id":"c","Names":["/solo"],"Labels":{}},{"Id":"d","Names":["/nolabels"]}]
@@ -392,4 +461,44 @@ test "reads the engine's version and maker" {
     assert e.version == "29.1.3" && e.platform == "Docker Desktop 4.50.0"
     let bare = parse_engine(b("{}").view_of())?
     assert bare.version == "" && bare.platform == ""
+}
+
+/// One frame of `text` on stdout, as Docker sends it.
+fn frame(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [1, 0, 0, 0, 0, 0, (text.len() / 256).to_u8(), (text.len() % 256).to_u8()]
+    for x in b(text) { out.push(x) }
+    out
+}
+
+fn unframed(texts: Vec<str>) -> str {
+    let raw: Vec<u8> = []
+    for t in texts { for x in frame(t) { raw.push(x) } }
+    std.text.from_utf8_lossy(unframe(raw.view_of()).view_of())
+}
+
+test "a line in several frames keeps only its first timestamp" {
+    let t = "2026-12-29T09:26:32.013063950Z"
+    assert unframed(["$t long", "$t er", "$t  line\n", "$t next\n"]) == "$t longer line\n$t next\n"
+    // At the start of a line it stays, and text that only looks a bit like one always does.
+    assert unframed(["$t a\n", "$t b"]) == "$t a\n$t b"
+    assert unframed(["$t a", "$t"]) == "$t a$t"
+    assert unframed(["$t a", " 2026-12-29 is a date, not a whole timestamp"]) == "$t a 2026-12-29 is a date, not a whole timestamp"
+}
+
+test "text that only looks like a timestamp is left alone" {
+    let odd: Vec<str> = [
+        // No dot before the nanoseconds.
+        "2026-12-29T09:26:32 013063950Z hello",
+        // The marks are in place, but other bytes are parts of longer characters, also at both cuts.
+        "éé-ééxTéééé.ééééxZ hello",
+        "2026-12-29T09:26:32.01306395éé hello",
+        "日本語日本語日本語日本語日本語",
+    ]
+    for l in odd {
+        let got = stamped("web", [l.clone()])
+        assert got.len() == 1 && got[0].at == "" && got[0].text == l
+    }
+    let t = "2026-12-29T09:26:32.013063950Z"
+    let got = stamped("web", ["$t 日本"])
+    assert got[0].at == t && got[0].text == "日本"
 }

@@ -264,6 +264,8 @@ test "scrolled-up logs stay put when lines arrive" {
     assert log_window(s.log_lines.len(), s.rows, s.log_up) == (1, 3)
 }
 
+fn skip_columns(line: str, cols: u64) -> str { line[skipped(line, cols)..line.len()].clone() }
+
 test "long log lines scroll sideways, but not past their end" {
     assert skip_columns("abcdef", 2) == "cdef"
     assert skip_columns("abc", 9) == ""
@@ -781,9 +783,8 @@ test "web ports are the published ones, lowest first and each once" {
     assert web_ports("3000->3000, 3000->3001, 0->80, x->80") == [3000u64]
 }
 
-test "the opened note names the other published ports" {
-    assert opened_text([3000u64]) == "Opened http://localhost:3000 in your browser"
-    assert opened_text([3000u64, 9229, 54321]) == "Opened http://localhost:3000 in your browser (also published: 9229, 54321)"
+test "the opened note names the port" {
+    assert opened_text(3000) == "Opened http://localhost:3000 in your browser"
 }
 
 test "the browser is opened through explorer.exe" {
@@ -807,6 +808,140 @@ test "o opens a running container's published port at once" {
     assert s.note == "Still working on the last action"
     let _ = update(mut s, .Done("Opened http://localhost:8080 in your browser"))
     assert !s.busy && !s.note_bad
+}
+
+/// A list with one running container, "api", that publishes `ports`.
+fn publishing(ports: Vec<u64>) -> State {
+    let c = box_of("a1", "api", "running")
+    let parts: Vec<str> = []
+    for p in ports { parts.push("$p->$p") }
+    c.ports = std.text.join(parts, ", ")
+    let s = State {}
+    let _ = update(mut s, .Listed([c]))
+    s
+}
+
+/// `publishing`, after `o` opened its picker.
+fn picking(ports: Vec<u64>) -> State {
+    let s = publishing(ports)
+    let _ = on_key(mut s, key('o'))
+    assert s.ports is .Some(_) && s.job is .None && !s.busy
+    s
+}
+
+/// Whether the picker closed and `port` is being opened.
+fn opens(s: State, port: u64) -> bool {
+    s.ports is .None && s.busy && s.job is .Some(.Open { url, opened }) && url == web_url(port) && opened == opened_text(port)
+}
+
+/// The chosen row of the picker.
+fn picked(s: State) -> u64 {
+    let .Some(pick) = s.ports else { return 999 }
+    pick.table.selected
+}
+
+/// The screen row that shows `text`.
+fn row_of(app: tui.TestApp<Msg>, text: str) -> u64 {
+    for row in 0..app.rt.grid.rows { if app.row(row).contains(text) { return row } }
+    999
+}
+
+test "o asks which port when there are more, and Enter opens the chosen one" {
+    let s = picking([3000, 9229, 5432])
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Open which port of api?")
+    assert app.contains("1  http://localhost:3000") && app.contains("2  http://localhost:5432") && app.contains("3  http://localhost:9229")
+    assert app.contains("enter open") && app.contains("1-9 open") && app.contains("esc cancel")
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    assert picked(s) == 1
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert opens(s, 5432)
+    assert s.note == "Opening http://localhost:5432..."
+}
+
+test "a digit opens that port at once, with Shift too, and one past the end does nothing" {
+    let s = picking([3000, 9229])
+    let _ = on_key(mut s, key('3'))
+    let _ = on_key(mut s, key('0'))
+    assert s.ports is .Some(_) && s.job is .None && picked(s) == 0
+    let _ = on_key(mut s, key('2'))
+    assert opens(s, 9229)
+    let t = picking([3000, 9229])
+    let _ = on_key(mut t, terminal.Event.Key { code: '1', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS })
+    assert opens(t, 3000)
+}
+
+test "Esc closes the port picker, and q, ? and / do nothing in it" {
+    let s = picking([3000, 9229])
+    assert on_key(mut s, key('q')) is .Redraw
+    let _ = on_key(mut s, key('?'))
+    let _ = on_key(mut s, key('/'))
+    assert s.ports is .Some(_) && !s.help && !s.finding
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.ports is .None && s.job is .None && !s.busy
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "the port picker does not open while the last action runs" {
+    let s = publishing([3000, 9229])
+    s.busy = true
+    let _ = on_key(mut s, key('o'))
+    assert s.ports is .None && s.job is .None
+    assert s.note == "Still working on the last action" && s.note_bad
+}
+
+test "a refresh leaves the port picker as it was" {
+    let s = picking([3000, 9229])
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Listed([box_of("b2", "db", "running")]))
+    assert picked(s) == 1
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert opens(s, 9229)
+}
+
+test "a click opens a port, and one that arrives late does nothing" {
+    let s = picking([3000, 9229])
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.click(40, row_of(app, "localhost:9229").to_u16()) is .Some(_)
+    let _ = update(mut s, .OpenPort(2))
+    assert s.ports is .Some(_) && s.job is .None
+    let _ = update(mut s, .OpenPort(1))
+    assert opens(s, 9229)
+    let t = publishing([3000, 9229])
+    let _ = update(mut t, .OpenPort(1))
+    assert t.job is .None && !t.busy
+}
+
+test "only the first nine ports are numbered" {
+    let ports: Vec<u64> = []
+    for i in 0..11 { ports.push(3001 + i) }
+    let s = picking(ports)
+    let app = tui.TestApp.new<Msg>(80, 40)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("9  http://localhost:3009") && app.contains("   http://localhost:3010")
+    assert !app.contains("10  http") && !app.contains("1  http://localhost:3011")
+}
+
+test "a port picker longer than the screen scrolls with the choice" {
+    let ports: Vec<u64> = []
+    for i in 0..30 { ports.push(3001 + i) }
+    let s = picking(ports)
+    let app = tui.TestApp.new<Msg>(80, 16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("localhost:3001") && !app.contains("localhost:3030")
+    let _ = on_key(mut s, key(terminal.KEY_END))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Open which port of api?") && app.contains("localhost:3030") && !app.contains("localhost:3001")
+    // A smaller window keeps the chosen port in sight.
+    let small = tui.TestApp.new<Msg>(80, 10)
+    small.draw { mut v => draw(mut s, mut v) }
+    assert small.contains("localhost:3030")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert opens(s, 3030)
 }
 
 test "o says why it cannot open a stopped container, one without ports or a lost one" {
@@ -1090,7 +1225,7 @@ test "the disk screen lists the volumes no container uses in 80 columns" {
     assert app.contains("old_dbdata") && app.contains("250.0 MB")
     assert app.contains("old_cache") && app.contains("1.2 MB")
     assert app.contains(anon) && app.contains("0 B")
-    assert app.contains("del remove volume") && app.contains("p clean up") && app.contains("q quit")
+    assert app.contains("del remove  i images") && app.contains("p clean up") && app.contains("q quit")
     let none = on_disk([])
     let other = tui.TestApp.new<Msg>(80, 24)
     other.draw { mut v => draw(mut none, mut v) }
@@ -1135,7 +1270,7 @@ fn on_images(move images: Vec<bdock.docker.Image>) -> State {
 
 test "i then Del on the disk screen removes the chosen image after a yes" {
     let s = on_images(old_images())
-    assert s.disk_images
+    assert s.disk_tab is .Images
     let _ = on_key(mut s, key(terminal.KEY_DELETE))
     assert s.ask is .Some(.Image { id, name }) && id == "sha256:p1" && name == "supabase/postgres:15.1.0.147"
     assert s.job is .None
@@ -1159,7 +1294,7 @@ test "Down chooses the next image, and v goes back to the volumes" {
     let _ = on_key(mut s, key('n'))
     assert s.ask is .None && s.job is .None
     let _ = on_key(mut s, key('v'))
-    assert !s.disk_images
+    assert s.disk_tab is .Volumes
     let _ = on_key(mut s, key(terminal.KEY_DELETE))
     assert s.ask is .Some(.Volume { name }) && name == "old_dbdata"
 }
@@ -1188,7 +1323,7 @@ test "Del on the images does nothing while measuring or without unused images" {
     let s = two()
     let _ = on_key(mut s, key('d'))
     let _ = on_key(mut s, key('i'))
-    assert s.disk_images
+    assert s.disk_tab is .Images
     let _ = on_key(mut s, key(terminal.KEY_DELETE))
     assert s.ask is .None && s.job is .None && s.note == ""
     let app = tui.TestApp.new<Msg>(80, 24)
@@ -1247,7 +1382,7 @@ test "Esc and d again start on the volumes, at the top of both" {
     let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
     assert s.screen is .List
     let _ = on_key(mut s, key('d'))
-    assert !s.disk_images && s.img_table.selected == 0
+    assert s.disk_tab is .Volumes && s.img_table.selected == 0
     let _ = update(mut s, .Measured(disk_full(old_volumes(), old_images())))
     let _ = on_key(mut s, key(terminal.KEY_DELETE))
     assert s.ask is .Some(.Volume { name }) && name == "old_dbdata"
@@ -1260,7 +1395,7 @@ test "Esc and d again start on the volumes, at the top of both" {
 test "v does nothing on the list" {
     let s = two()
     assert on_key(mut s, key('v')) is .None
-    assert s.screen is .List && !s.disk_images
+    assert s.screen is .List && s.disk_tab is .Volumes
     assert s.ask is .None && s.job is .None
 }
 
@@ -1277,20 +1412,20 @@ test "the image view lists the images no container uses in 80 columns" {
     assert app.contains("supabase/postgres:15.1.0.147") && app.contains("1.1 GB")
     assert app.contains("node:20") && app.contains("350.0 MB")
     assert app.contains("<none> 3f9c0a1b2c3d") && app.contains("12.0 MB")
-    assert app.contains("del remove image  v volumes  p clean up  esc back  ? keys  q quit")
+    assert app.contains("del remove  v volumes  n networks  p clean up  esc back  ? keys  q quit")
     let none = on_images([])
     let other = tui.TestApp.new<Msg>(80, 24)
     other.draw { mut v => draw(mut none, mut v) }
     assert other.contains("Every image is used by a container.")
-    assert !other.contains("del") && other.contains("v volumes  p clean up  esc back  ? keys  q quit")
+    assert !other.contains("del") && other.contains("v volumes  n networks  p clean up  esc back  ? keys  q quit")
     let vols = on_disk(old_volumes())
     let third = tui.TestApp.new<Msg>(80, 24)
     third.draw { mut v => draw(mut vols, mut v) }
-    assert third.contains("del remove volume  i images  p clean up  esc back  ? keys  q quit")
+    assert third.contains("del remove  i images  n networks  p clean up  esc back  ? keys  q quit")
     let empty = on_disk([])
     let fourth = tui.TestApp.new<Msg>(80, 24)
     fourth.draw { mut v => draw(mut empty, mut v) }
-    assert fourth.contains("i images  p clean up  esc back  ? keys  q quit") && !fourth.contains("del")
+    assert fourth.contains("i images  n networks  p clean up  esc back  ? keys  q quit") && !fourth.contains("del")
 }
 
 test "a long image list scrolls and keeps the chosen image on screen" {
@@ -1305,6 +1440,120 @@ test "a long image list scrolls and keeps the chosen image on screen" {
     assert app.contains("img_39:1") && !app.contains("img_10:1") && app.contains("q quit")
     let _ = on_key(mut s, key(terminal.KEY_DELETE))
     assert s.ask is .Some(.Image { id, .. }) && id == "sha256:39"
+}
+
+fn net(id: str, name: str, driver: str) -> bdock.docker.Network {
+    bdock.docker.Network { id: id.clone(), name: name.clone(), driver: driver.clone() }
+}
+
+fn old_networks() -> Vec<bdock.docker.Network> { [net("n1", "blog_default", "bridge"), net("n2", "lan", "macvlan")] }
+
+fn disk_nets(move nets: Vec<bdock.docker.Network>) -> bdock.docker.Disk {
+    let d = disk_full(old_volumes(), old_images())
+    d.unused_networks = nets
+    d
+}
+
+/// The disk screen over the list of `two`, measured with volumes, images and `nets`, showing networks.
+fn on_networks(move nets: Vec<bdock.docker.Network>) -> State {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = update(mut s, .Measured(disk_nets(nets)))
+    let _ = on_key(mut s, key('n'))
+    s
+}
+
+test "n then Del on the disk screen removes the chosen network after a yes" {
+    let s = on_networks(old_networks())
+    assert s.disk_tab is .Networks
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .Some(.Network { id, name }) && id == "n2" && name == "lan"
+    assert s.job is .None
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Remove network lan?") && app.contains("No container uses it now")
+    // While it asks, n means no; it does not switch tabs.
+    let _ = on_key(mut s, key('n'))
+    assert s.ask is .None && s.job is .None && s.disk_tab is .Networks
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    let _ = on_key(mut s, key('y'))
+    assert s.job is .Some(.Network { id, name }) && id == "n2" && name == "lan"
+    assert s.busy && s.unfinished == "" && s.note == "Removing network lan..."
+    s.watch = .None
+    let _ = update(mut s, .Done("Removed network lan"))
+    assert !s.busy && !s.note_bad && s.note == "Removed network lan"
+    assert s.watch is .Some(.Disk)
+}
+
+test "Del on the networks does nothing while measuring or without unused networks" {
+    let s = two()
+    let _ = on_key(mut s, key('d'))
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.job is .None && s.note == ""
+    let _ = update(mut s, .Measured(disk_nets([])))
+    let _ = on_key(mut s, key(terminal.KEY_DELETE))
+    assert s.ask is .None && s.job is .None && s.note == ""
+}
+
+test "v, i and n switch the disk screen, and each keeps its own choice" {
+    let s = on_networks(old_networks())
+    assert on_key(mut s, key('n')) is .None
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    assert s.net_table.selected == 1 && s.vol_table.selected == 0 && s.img_table.selected == 0
+    assert on_key(mut s, key('i')) is .Redraw
+    assert s.disk_tab is .Images
+    assert on_key(mut s, key('v')) is .Redraw
+    assert s.disk_tab is .Volumes
+    assert on_key(mut s, key('n')) is .Redraw
+    assert s.disk_tab is .Networks && s.net_table.selected == 1
+    // Opening the screen again starts on the volumes, at the top.
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    let _ = on_key(mut s, key('d'))
+    assert s.disk_tab is .Volumes && s.net_table.selected == 0
+}
+
+test "a new measurement keeps the chosen network by id, and a gone one leaves the choice in the list" {
+    let s = on_networks(old_networks())
+    let _ = on_key(mut s, key(terminal.KEY_DOWN))
+    let _ = update(mut s, .Measured(disk_nets([net("n0", "a_default", "bridge"), net("n1", "blog_default", "bridge"), net("n2", "lan", "macvlan")])))
+    assert s.net_table.selected == 2
+    // The same name with another id is another network.
+    let _ = update(mut s, .Measured(disk_nets([net("n2", "lan", "macvlan"), net("n3", "lan", "macvlan"), net("n4", "web", "bridge")])))
+    assert s.net_table.selected == 0
+    let _ = on_key(mut s, key(terminal.KEY_END))
+    let _ = update(mut s, .Measured(disk_nets(old_networks())))
+    assert s.net_table.selected == 1
+}
+
+test "the network view lists the networks no container uses, cleaned, in 80 columns" {
+    let s = on_networks([net("n1", "blog_default", "bridge"), net("n2", "lan\nx", "mac\nv")])
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Networks no container uses") && !app.contains("Volumes no container uses")
+    assert app.contains("NETWORK") && app.contains("DRIVER") && !app.contains("SIZE")
+    assert app.contains("blog_default") && app.contains("bridge")
+    assert app.contains(one_line("lan\nx")) && app.contains(one_line("mac\nv"))
+    let none = on_networks([])
+    let other = tui.TestApp.new<Msg>(80, 24)
+    other.draw { mut v => draw(mut none, mut v) }
+    assert other.contains("Every network is built in or used by a container.")
+    assert !other.contains("del") && other.contains("v volumes  i images  p clean up  esc back  ? keys  q quit")
+}
+
+test "the disk hints stay whole in 80 columns on every tab" {
+    let s = on_networks(old_networks())
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let _ = on_key(mut s, key('v'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("del remove  i images  n networks  p clean up  esc back  ? keys  q quit")
+    let _ = on_key(mut s, key('i'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("del remove  v volumes  n networks  p clean up  esc back  ? keys  q quit")
+    let _ = on_key(mut s, key('n'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("del remove  v volumes  i images  p clean up  esc back  ? keys  q quit")
 }
 
 /// A Supabase-like group that Compose cannot see: db and kong in `up`, studio stopped.
@@ -1834,8 +2083,8 @@ test "c copies every log line at once, not only those on the screen" {
     assert app.contains("c copy") && app.contains("q quit") && !app.contains("line 0 ")
     let _ = on_key(mut s, key('c'))
     assert s.ask is .None && s.note == "Copying..."
-    assert s.job is .Some(.Copy { bytes, copied }) && bytes == clip_bytes(s.log_lines)
-        && copied == "Copied 60 lines of ${s.log_name} to the Windows clipboard"
+    assert s.job is .Some(.Copy { lines, copied }) && lines == s.log_lines
+        && copied == "Copied 60 lines of ${s.log_name} to the clipboard"
     // It is quick and changes nothing, so q does not wait for it.
     assert on_key(mut s, key('q')) is .Quit
 }
@@ -1867,6 +2116,38 @@ test "clip.exe gets UTF-16 with Windows line ends and no byte order mark" {
     // "ş" is one unit, and the emoji is a pair of them.
     let want: Vec<u8> = [0x61, 0x00, 0x5F, 0x01, 0x0D, 0x00, 0x0A, 0x00, 0x3D, 0xD8, 0x00, 0xDE, 0x0D, 0x00, 0x0A, 0x00]
     assert clip_bytes(["aş", "😀"]) == want
+}
+
+test "Linux's clipboard tools get UTF-8 with Linux line ends" {
+    let want: Vec<u8> = [0x61, 0xC5, 0x9F, 0x0A, 0xF0, 0x9F, 0x98, 0x80, 0x0A]
+    assert text_bytes(["aş", "😀"]) == want
+    let none: Vec<u8> = []
+    assert text_bytes([]) == none
+}
+
+test "the desktop is known by variables that are set and not empty" {
+    let none = desk_from("", "", "")
+    assert !none.wayland && !none.x11 && !none.browser
+    let wayland = desk_from("wayland-0", "", "")
+    assert wayland.wayland && !wayland.x11 && !wayland.browser
+    let x11 = desk_from("", ":0", "")
+    assert !x11.wayland && x11.x11 && !x11.browser
+    let browser = desk_from("", "", "firefox")
+    assert !browser.wayland && !browser.x11 && browser.browser
+}
+
+test "clip.exe is tried first, then the tools for the desktop" {
+    assert copy_tools(Desk {}) == [["clip.exe"]]
+    assert copy_tools(Desk { browser: true }) == [["clip.exe"]]
+    assert copy_tools(Desk { wayland: true }) == [["clip.exe"], ["wl-copy"]]
+    let xclip: Vec<str> = ["xclip", "-selection", "clipboard"]
+    let xsel: Vec<str> = ["xsel", "--clipboard", "--input"]
+    assert copy_tools(Desk { x11: true }) == [["clip.exe"], xclip.clone(), xsel.clone()]
+    assert copy_tools(Desk { wayland: true, x11: true }) == [["clip.exe"], ["wl-copy"], xclip, xsel]
+    assert missing_copy_tool(Desk {}) == "no desktop to copy to"
+    assert missing_copy_tool(Desk { wayland: true }) == "no clipboard tool found. Install wl-clipboard"
+    assert missing_copy_tool(Desk { x11: true }) == "no clipboard tool found. Install xclip or xsel"
+    assert missing_copy_tool(Desk { wayland: true, x11: true }) == "no clipboard tool found. Install wl-clipboard or xclip"
 }
 
 /// Project logs from "time name text" entries.
@@ -1958,4 +2239,479 @@ test "L does nothing without a project or on a lost selection" {
     gone.lost = true
     let _ = on_key(mut gone, key('L'))
     assert gone.screen is .List && gone.note_bad
+}
+
+/// Six containers in the usual order: web, job (stopped), api, fresh, idle and solo.
+fn sortable() -> State {
+    let web = in_project("a1", "web", "alpha")
+    let job = in_project("a2", "job", "alpha")
+    job.state = "exited"
+    let api = in_project("b1", "api", "beta")
+    let fresh = in_project("b2", "fresh", "beta")
+    let s = State {}
+    let _ = update(mut s, .Listed([web, job, api, fresh, box_of("c1", "idle", "running"), box_of("c2", "solo", "running")]))
+    s
+}
+
+/// Readings for `sortable`: web and solo tie on CPU, api and solo on memory, idle reads 0 of both, job
+/// is stopped but still has an old reading, and fresh has none.
+fn sortable_loads() -> Vec<Load> {
+    [
+        Load { id: "c2", cpu: .Some(50), memory: 900 }, Load { id: "a2", cpu: .Some(999), memory: 9999 },
+        Load { id: "c1", cpu: .Some(0), memory: 0 }, Load { id: "b1", cpu: .Some(1200), memory: 900 },
+        Load { id: "a1", cpu: .Some(50), memory: 100 },
+    ]
+}
+
+fn press(mut s: State, code: u32, times: u64) {
+    for _ in 0..times { let _ = on_key(mut s, key(code)) }
+}
+
+test "b steps through the orders, and the title names all but the usual one" {
+    let s = mixed()
+    let usual = shown(s)
+    let app = tui.TestApp.new<Msg>(80, 20)
+    let orders: Vec<Sort> = [.Cpu, .Memory, .Status, .Project]
+    let names: Vec<str> = [", by CPU", ", by memory", ", by status", ""]
+    for i in 0..4 {
+        assert on_key(mut s, key('b')) is .Redraw
+        assert s.sort == orders[i]
+        assert title(s) == "Containers  2 running, 4 total${names[i]}"
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("4 total${names[i]}")
+    }
+    assert !app.contains(", by ")
+    assert shown(s) == usual
+    press(mut s, 'b', 1)
+    press(mut s, 'f', 1)
+    assert title(s) == "Containers  2 running, 4 total, by CPU  (showing 2: running)"
+}
+
+test "by CPU, the busiest comes first, and those without a reading last" {
+    let s = sortable()
+    let _ = update(mut s, .Loaded(sortable_loads()))
+    press(mut s, 'b', 1)
+    assert shown(s) == "api web solo idle job fresh"
+    // The first reading of a container has memory but no CPU use yet.
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .None, memory: 5 }, Load { id: "c2", cpu: .Some(0), memory: 1 }]))
+    assert shown(s) == "solo web job api fresh idle"
+    press(mut s, 'f', 1)
+    assert shown(s) == "solo web api fresh idle"
+}
+
+test "by memory, the largest comes first, and a reading of 0 before none" {
+    let s = sortable()
+    let _ = update(mut s, .Loaded(sortable_loads()))
+    press(mut s, 'b', 2)
+    assert shown(s) == "api solo web idle job fresh"
+    let _ = update(mut s, .Loaded([Load { id: "a1", cpu: .None, memory: 5 }]))
+    assert shown(s) == "web job api fresh idle solo"
+}
+
+test "by status, trouble comes first and ties stay in order" {
+    let sick = box_of("s1", "sick", "running")
+    sick.status = "Up 5 minutes (unhealthy)"
+    let s = State {}
+    let _ = update(mut s, .Listed([
+        box_of("o1", "odd", "removing"), box_of("e1", "exited1", "exited"), box_of("n1", "created", "created"),
+        box_of("r1", "up1", "running"), box_of("p1", "paused", "paused"), box_of("e2", "exited2", "exited"),
+        box_of("d1", "dead", "dead"), box_of("r2", "up2", "running"), box_of("l1", "looping", "restarting"), sick,
+    ]))
+    press(mut s, 'b', 3)
+    assert shown(s) == "sick looping dead paused up1 up2 created exited1 exited2 odd"
+    // A new list is sorted too.
+    let _ = update(mut s, .Listed([box_of("e1", "exited1", "exited"), box_of("r1", "up1", "running")]))
+    assert shown(s) == "up1 exited1"
+}
+
+test "the selection follows its container through every order and reading" {
+    let s = sortable()
+    let _ = update(mut s, .Loaded(sortable_loads()))
+    press(mut s, terminal.KEY_DOWN, 2)
+    for _ in 0..4 {
+        press(mut s, 'b', 1)
+        assert s.view[s.table.selected].id == "b1" && !s.lost
+    }
+    assert s.table.selected == 2
+    for _ in 0..2 {
+        // By CPU, then by memory.
+        press(mut s, 'b', 1)
+        let _ = update(mut s, .Loaded(sortable_loads()))
+        assert s.table.selected == 0 && s.view[0].id == "b1"
+        let _ = update(mut s, .Loaded([Load { id: "c2", cpu: .Some(9), memory: 9 }, Load { id: "b1", cpu: .Some(1), memory: 1 }]))
+        assert s.table.selected == 1 && s.view[1].id == "b1" && !s.lost
+    }
+    press(mut s, 'r', 1)
+    assert s.ask is .Some(.Act { id, .. }) && id == "b1"
+}
+
+test "a lost selection stays lost when the order changes, and a reading keeps the offline message" {
+    let s = sortable()
+    let _ = update(mut s, .Listed([box_of("c1", "idle", "running"), box_of("c2", "solo", "running")]))
+    assert s.lost
+    let _ = update(mut s, .Offline("Docker is not running"))
+    for _ in 0..4 {
+        press(mut s, 'b', 1)
+        assert s.lost
+        let _ = update(mut s, .Loaded(sortable_loads()))
+        assert s.lost && s.offline == "Docker is not running"
+    }
+    press(mut s, 'b', 1)
+    assert shown(s) == "solo idle"
+    press(mut s, 's', 1)
+    assert s.ask is .None && s.job is .None && s.note.contains("gone")
+}
+
+test "a reading leaves the list alone by project and by status" {
+    let s = sortable()
+    press(mut s, terminal.KEY_DOWN, 1)
+    let _ = update(mut s, .Loaded(sortable_loads()))
+    assert shown(s) == "web job api fresh idle solo" && s.table.selected == 1
+    press(mut s, 'b', 3)
+    assert shown(s) == "web api fresh idle solo job" && s.table.selected == 5
+    let _ = update(mut s, .Loaded([Load { id: "c2", cpu: .Some(9999), memory: 9999 }]))
+    assert shown(s) == "web api fresh idle solo job" && s.table.selected == 5 && !s.lost
+}
+
+test "in another order, every row names its project" {
+    let s = sortable()
+    press(mut s, 'b', 3)
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    // Rows: title, blank, header, then web api fresh idle solo job.
+    assert app.row(3).contains("alpha") && app.row(3).contains("web")
+    assert app.row(4).contains("beta") && app.row(4).contains("api")
+    assert app.row(5).contains("beta") && app.row(5).contains("fresh")
+    assert app.row(6).contains("idle") && !app.row(6).contains("beta")
+    assert app.row(8).contains("alpha") && app.row(8).contains("job")
+    press(mut s, 'b', 1)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(4).contains("job") && !app.row(4).contains("alpha")
+}
+
+test "Esc clears the message and the filter, but keeps the order" {
+    let s = sortable()
+    press(mut s, 'b', 2)
+    press(mut s, 'f', 1)
+    s.note = "Done"
+    press(mut s, terminal.KEY_ESCAPE, 1)
+    assert s.note.is_empty() && s.show is .Running && s.sort is .Memory
+    press(mut s, terminal.KEY_ESCAPE, 1)
+    assert s.show is .All && s.sort is .Memory
+    press(mut s, terminal.KEY_ESCAPE, 1)
+    assert s.sort is .Memory
+}
+
+test "S, R and D on a group Compose cannot see keep to its usual order, whatever the list's" {
+    let s = cloud("running")
+    let _ = update(mut s, .Loaded([Load { id: "p2", cpu: .Some(90), memory: 1 }, Load { id: "p1", cpu: .Some(10), memory: 1 }]))
+    press(mut s, 'b', 1)
+    assert s.view[0].id == "p2" && s.view[1].id == "p1"
+    let up: Vec<str> = ["p1", "p2"]
+    let all: Vec<str> = ["p1", "p2", "p3"]
+    press(mut s, 'S', 1)
+    assert s.ask is .Some(.Group { verb, ids, .. }) && verb == "stop" && ids == up
+    press(mut s, 'n', 1)
+    press(mut s, 'R', 1)
+    assert s.ask is .Some(.Group { verb, ids, .. }) && verb == "restart" && ids == all
+    // By status a created container comes before the exited ones.
+    let d = cloud("exited")
+    let items = d.items.clone()
+    items[2].state = "created"
+    let _ = update(mut d, .Listed(items))
+    press(mut d, 'b', 3)
+    assert d.view[1].id == "p3" && d.view[2].id == "p1"
+    d.table.selected = 1
+    press(mut d, 'D', 1)
+    assert d.ask is .Some(.Group { verb, ids, .. }) && verb == "down" && ids == all
+}
+
+/// `line` cut into the rows of `wrap_at`.
+fn wrapped(line: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for (from, to) in wrap_at(line, cols) { out.push(line[from..to].clone()) }
+    out
+}
+
+test "wrapping a log line keeps every space and cuts between characters" {
+    assert wrapped("", 5) == [""]
+    assert wrapped("12345", 5) == ["12345"]
+    assert wrapped("123456", 5) == ["12345", "6"]
+    assert wrapped("    at  f(x)  ", 6) == ["    at", "  f(x)", "  "]
+    assert wrapped("日本語x", 3) == ["日", "本", "語x"]
+    assert wrapped("日本語", 4) == ["日本", "語"]
+    assert wrapped("e\u{301}e\u{301}e\u{301}", 2) == ["e\u{301}e\u{301}", "e\u{301}"]
+    // Too narrow for a wide character, or for anything: still one on each row.
+    assert wrapped("日本", 1) == ["日", "本"]
+    assert wrapped("ab", 0) == ["a", "b"]
+}
+
+/// The text of the row at the bottom of the log screen.
+fn bottom(s: State) -> str {
+    let (_, to) = log_window(s.log_rows.len(), s.rows, s.log_up)
+    let r = s.log_rows[to - 1]
+    s.log_lines[r.line][r.from..r.to].clone()
+}
+
+test "a wrapped line taller than the screen scrolls through every row" {
+    let s = log_screen(["first", "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeee", "last"])
+    let _ = on_key(mut s, key('w'))
+    assert s.log_rows.len() == 7 && s.log_up == 0
+    let seen: Vec<str> = []
+    for _ in 0..5 {
+        seen.push(bottom(s))
+        let _ = on_key(mut s, key(terminal.KEY_UP))
+    }
+    assert seen == ["last", "eeeeeeeeee", "dddddddddd", "cccccccccc", "bbbbbbbbbb"]
+    assert log_window(s.log_rows.len(), s.rows, s.log_up) == (0, 3)
+    // There is nothing to the right of a wrapped line.
+    let _ = on_key(mut s, key(terminal.KEY_RIGHT))
+    assert s.log_left == 0
+    // The setting stays for the next container.
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.log_wrap && s.log_rows.is_empty()
+}
+
+test "a match across the edge of a row is highlighted on both" {
+    assert found_in("xxabxx", "AB", 0, 3) == [(2, 3)]
+    assert found_in("xxabxx", "AB", 3, 6) == [(3, 4)]
+    assert found_in("ababab", "ab", 2, 4) == [(2, 4)]
+    assert found_in("abc", "", 0, 3).is_empty()
+    let s = log_screen(["0123456needle"])
+    typing(mut s, "w/needle")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let app = tui.TestApp.new<Msg>(12, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(2).contains("0123456nee") && app.row(3).contains("dle")
+    let plain = terminal.cell_style(app.rt.grid, 1, 2)
+    let hit = terminal.cell_style(app.rt.grid, 8, 2)
+    assert plain != hit
+    assert terminal.cell_style(app.rt.grid, 7, 2) == plain
+    assert terminal.cell_style(app.rt.grid, 1, 3) == hit && terminal.cell_style(app.rt.grid, 3, 3) == hit
+    assert terminal.cell_style(app.rt.grid, 4, 3) != hit
+    // Scrolled sideways into a match, the rest of it is highlighted too.
+    let _ = on_key(mut s, key('w'))
+    s.log_left = 10
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(2).contains("dle") && !app.row(2).contains("edle")
+    assert terminal.cell_style(app.rt.grid, 1, 2) == hit
+}
+
+test "a search goes to the row that holds the match in a tall line" {
+    let tall = ""
+    for _ in 0..8 { tall = "${tall}..........".clone() }
+    let s = log_screen(["a", "${tall}needle$tall", "z"])
+    typing(mut s, "w/needle")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let (from, to) = log_window(s.log_rows.len(), s.rows, s.log_up)
+    // Row 0 is "a", and the match is on the ninth row of the next line.
+    assert from <= 9 && 9 < to
+    assert s.log_left == 0
+}
+
+test "the view stays on its line through w, t, f, a resize and new lines" {
+    let lines: Vec<str> = []
+    for i in 0..40 { lines.push(if i % 2 == 0 { "hit $i with a text of some length" } else { "other $i" }) }
+    let s = log_screen(lines.clone())
+    typing(mut s, "/hit")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let app = tui.TestApp.new<Msg>(80, 14)
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..40 { let _ = on_key(mut s, key(terminal.KEY_UP)) }
+    for _ in 0..14 { let _ = on_key(mut s, key(terminal.KEY_DOWN)) }
+    assert s.rows == 7 && bottom(s) == "hit 20 with a text of some length"
+    for k in std.bytes.of_str("wwttff") {
+        let _ = on_key(mut s, key(k.to_u32()))
+        assert bottom(s).starts_with("hit 20 ")
+    }
+    // Narrow enough to wrap, and wide again.
+    let _ = on_key(mut s, key('w'))
+    let narrow = tui.TestApp.new<Msg>(22, 14)
+    narrow.draw { mut v => draw(mut s, mut v) }
+    assert s.log_laid == 20 && bottom(s) == "hit 20 with a text o"
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.log_laid == 78 && bottom(s).starts_with("hit 20 ")
+    narrow.draw { mut v => draw(mut s, mut v) }
+    // Two lines drop off the start and two arrive, one of them wrapped.
+    let later: Vec<str> = []
+    for i in 2..lines.len() { later.push(lines[i].clone()) }
+    later.push("new")
+    later.push("hit at last, which takes two rows")
+    let _ = update(mut s, .Logged { id: "a1", lines: later.clone() })
+    assert bottom(s) == "hit 20 with a text o"
+    let _ = on_key(mut s, key('f'))
+    later.push("hit more")
+    let _ = update(mut s, .Logged { id: "a1", lines: later })
+    assert s.log_only && bottom(s) == "hit 20 with a text o"
+}
+
+test "wrapped project logs stay on their row when a line arrives between older ones" {
+    let s = project_screen(2, ["1 a one", "2 a 0123456789abc", "5 b five", "6 b six"])
+    s.cols = 10
+    let _ = on_key(mut s, key('w'))
+    for _ in 0..2 { let _ = on_key(mut s, key(terminal.KEY_UP)) }
+    assert bottom(s) == "6789abc"
+    let _ = update(mut s, .ProjectLogged {
+        project: "shop", logs: project_lines(["1 a one", "1 b x", "2 a 0123456789abc", "3 a new", "5 b five", "6 b six"]),
+    })
+    assert bottom(s) == "6789abc"
+    // Its line is gone, so the next one that is left takes its place, from the start.
+    let _ = update(mut s, .ProjectLogged { project: "shop", logs: project_lines(["4 a y", "5 b five", "6 b six"]) })
+    assert bottom(s) == "b | five"
+}
+
+test "a timestamp is shown to the second, and anything else not at all" {
+    assert time_text("2026-12-29T09:26:32.013063950Z") == "2026-12-29 09:26:32Z"
+    for bad in ["", "1", "2026-12-29T09:26:32Z", "2026-12-29T09:26:32.013063950+", "日本語日本語日本語日"] {
+        assert time_text(bad) == ""
+    }
+}
+
+test "t shows each line's time in a dim column that neither wraps nor scrolls" {
+    let t = "2026-12-29T09:26:3"
+    let s = log_screen(["${t}1.013063950Z 0123456789abcdefghij", "${t}2.013063950Z   two"])
+    assert s.log_lines == ["0123456789abcdefghij", "  two"]
+    let app = tui.TestApp.new<Msg>(35, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(2).contains("0123456789") && !app.contains("2026")
+    let ink = terminal.cell_style(app.rt.grid, 1, 2)
+    typing(mut s, "t")
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(2).contains("2026-12-29 09:26:31Z 0123456789a") && app.row(3).contains("2026-12-29 09:26:32Z   two")
+    assert terminal.cell_style(app.rt.grid, 1, 2) != ink && terminal.cell_style(app.rt.grid, 22, 2) == ink
+    let _ = on_key(mut s, key(terminal.KEY_RIGHT))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(2).contains("2026-12-29 09:26:31Z 789abcdefgh")
+    typing(mut s, "w")
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.log_left == 0
+    assert app.row(2).contains("2026-12-29 09:26:31Z 0123456789ab")
+    assert app.row(3).contains("                      cdefghij") && !app.row(3).contains("2026")
+    // The search is in the text only.
+    typing(mut s, "/2026")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.find.is_empty() && s.note_bad
+}
+
+test "c copies the times only while they are shown" {
+    let s = log_screen(["2026-12-29T09:26:32.013063950Z one"])
+    let _ = on_key(mut s, key('c'))
+    assert s.job is .Some(.Copy { lines, .. }) && lines == ["one"]
+    s.job = .None
+    s.busy = false
+    typing(mut s, "tc")
+    assert s.job is .Some(.Copy { lines, .. }) && lines == ["2026-12-29 09:26:32Z one"]
+    // A line without a time has nothing before it.
+    let plain = log_screen(["one"])
+    typing(mut plain, "tc")
+    assert plain.job is .Some(.Copy { lines, .. }) && lines == ["one"]
+    // A project's lines have times as well.
+    let all = shop("running")
+    let _ = on_key(mut all, key('L'))
+    let _ = update(mut all, .ProjectLogged {
+        project: "shop", logs: project_lines(["2026-12-29T09:26:32.013063950Z web hi"]),
+    })
+    typing(mut all, "tc")
+    assert all.job is .Some(.Copy { lines, .. }) && lines == ["2026-12-29 09:26:32Z web | hi"]
+}
+
+test "f shows only the lines with the search text, and new ones as they arrive" {
+    let s = log_screen(["error 1", "b", "Error 2", "d"])
+    let _ = on_key(mut s, key('f'))
+    assert !s.log_only && s.note_bad && s.note.contains("Search with / first")
+    typing(mut s, "/error")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let _ = on_key(mut s, key('f'))
+    let _ = update(mut s, .Logged { id: "a1", lines: ["error 1", "b", "Error 2", "d", "error 3", "f"] })
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Logs  web  (following, only 3 lines with error)")
+    assert app.row(2).contains("error 1") && app.row(3).contains("Error 2") && app.row(4).contains("error 3")
+    let _ = on_key(mut s, key('n'))
+    assert s.find_at == 0
+    let _ = on_key(mut s, key('N'))
+    let _ = on_key(mut s, key('N'))
+    assert s.find_at == 4 && s.note == "Line 3 of 3 with error"
+    let _ = on_key(mut s, key('c'))
+    assert s.job is .Some(.Copy { lines, copied }) && lines == ["error 1", "Error 2", "error 3"] && copied.contains("3 lines")
+    // Escape: stop typing, show all lines, end the search, go back.
+    typing(mut s, "/x")
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !s.finding && s.log_only
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !s.log_only && s.find == "error" && s.log_rows.len() == 6
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.find.is_empty() && s.screen is .Logs
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert s.screen is .List
+}
+
+test "a filter whose lines have all gone says so, and copies nothing" {
+    let s = log_screen(["hit", "b"])
+    typing(mut s, "/hit")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let _ = on_key(mut s, key('f'))
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("only 1 line with hit")
+    let _ = update(mut s, .Logged { id: "a1", lines: ["c", "d"] })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("No line has hit any more. Press Esc to show all lines.")
+    let _ = on_key(mut s, key('c'))
+    assert s.job is .None && s.note_bad && s.note.contains("nothing to copy")
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !s.log_only && s.log_rows.len() == 2
+}
+
+/// Four lines, of which the filter shows the two with "hit".
+fn filtered_log() -> State {
+    let s = log_screen(["hit one", "two", "hit three", "four"])
+    typing(mut s, "/hit")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    let _ = on_key(mut s, key('f'))
+    s
+}
+
+test "a new search keeps the filter, and one without a match or text ends it" {
+    let s = filtered_log()
+    // "four" is hidden, but the new search still finds it.
+    typing(mut s, "/four")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.log_only && s.log_rows.len() == 1 && bottom(s) == "four"
+    for text in ["/zzz", "/"] {
+        let t = filtered_log()
+        typing(mut t, text)
+        let _ = on_key(mut t, key(terminal.KEY_ENTER))
+        assert !t.log_only && t.find.is_empty() && t.log_rows.len() == 4
+    }
+    // Another container starts without the filter.
+    open_logs(mut s, "b2", "", "db")
+    assert !s.log_only && s.find.is_empty()
+}
+
+test "the log hints fit in 80 columns in every mode, and wider ones show more" {
+    let s = log_screen(["hit"])
+    let wide = tui.TestApp.new<Msg>(100, 24)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert hints_width(hints(s)) + 2 <= s.cols
+    assert app.contains("w wrap") && !app.contains("t times") && app.contains("q quit")
+    wide.draw { mut v => draw(mut s, mut v) }
+    assert wide.contains("t times") && wide.contains("q quit")
+    typing(mut s, "/hit")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert hints_width(hints(s)) + 2 <= s.cols
+    assert app.contains("f filter") && !app.contains("end follow") && app.contains("q quit")
+    wide.draw { mut v => draw(mut s, mut v) }
+    assert wide.contains("f filter") && wide.contains("end follow") && wide.contains("q quit")
+    let _ = on_key(mut s, key('f'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert hints_width(hints(s)) + 2 <= s.cols
+    assert app.contains("end follow") && app.contains("esc all lines") && app.contains("q quit")
+    // The help fits too.
+    let _ = on_key(mut s, key('?'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Wrap long lines") && app.contains("Quit") && !app.contains("arrows scroll")
 }
