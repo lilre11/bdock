@@ -2,7 +2,7 @@
 namespace bdock
 
 /// The same as in package.blood, which a program cannot read. CI and release.sh compare the two.
-pub const VERSION: str = "0.8.0"
+pub const VERSION: str = "0.9.0"
 
 const REFRESH_NS: u64 = 1_500_000_000
 
