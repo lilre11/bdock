@@ -200,7 +200,7 @@ test "opens logs, ignores another container's lines, and goes back" {
     let s = two()
     let _ = on_key(mut s, key(terminal.KEY_ENTER))
     assert s.screen == .Logs
-    assert s.watch is .Some(.Logs(id)) && id == "a1"
+    assert s.watch is .Some(.Logs { id, .. }) && id == "a1"
     let _ = update(mut s, .Logged { id: "zz", lines: ["wrong"] })
     assert s.log_lines.is_empty()
     let _ = update(mut s, .Logged { id: "a1", lines: ["hello from web"] })
@@ -2173,7 +2173,7 @@ test "L follows a whole project, each line behind its container's name" {
     let s = shop("running")
     let _ = on_key(mut s, key('L'))
     assert s.screen is .Logs
-    assert s.watch is .Some(.ProjectLogs { project }) && project == "shop"
+    assert s.watch is .Some(.ProjectLogs { project, .. }) && project == "shop"
     let _ = update(mut s, .ProjectLogged { project: "other", logs: project_lines(["1 x wrong"]) })
     let _ = update(mut s, .Logged { id: "a1", lines: ["wrong"] })
     assert s.log_lines.is_empty()
@@ -2187,14 +2187,14 @@ test "L follows a whole project, each line behind its container's name" {
     assert app.contains("db    | ready")
     // An action that ends refreshes the project again, not one container.
     let _ = update(mut s, .Done("ok"))
-    assert s.watch is .Some(.ProjectLogs { project }) && project == "shop"
+    assert s.watch is .Some(.ProjectLogs { project, .. }) && project == "shop"
 }
 
 test "one container's logs after a project's do not mix with them" {
     let s = project_screen(5, ["1 web hello"])
     let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
     let _ = on_key(mut s, key(terminal.KEY_ENTER))
-    assert s.watch is .Some(.Logs(_))
+    assert s.watch is .Some(.Logs { .. })
     assert s.log_lines.is_empty()
     let _ = update(mut s, .ProjectLogged { project: "shop", logs: project_lines(["1 web late"]) })
     assert s.log_lines.is_empty()
@@ -2714,4 +2714,147 @@ test "the log hints fit in 80 columns in every mode, and wider ones show more" {
     let _ = on_key(mut s, key('?'))
     app.draw { mut v => draw(mut s, mut v) }
     assert app.contains("Wrap long lines") && app.contains("Quit") && !app.contains("arrows scroll")
+}
+
+/// `n` log lines, numbered from `from`.
+fn numbered(from: u64, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..from + n { out.push("line $i") }
+    out
+}
+
+test "older lines are counted only when all known ones are still there" {
+    assert came_before(["c", "d"], ["a", "b", "c", "d", "e"]) == .Some(2)
+    assert came_before(["a"], ["a", "b"]) == .Some(0)
+    assert came_before(["a", "b"], ["b", "c"]) is .None
+    assert came_before(["a", "b"], ["b"]) is .None
+    assert came_before(["a"], []) is .None
+}
+
+test "going up at the top loads older lines once, and the view stays on its line" {
+    let s = log_screen(numbered(500, 500))
+    s.watch = .None
+    let _ = on_key(mut s, key(terminal.KEY_HOME))
+    // The first Home only goes to the top.
+    assert s.watch is .None && bottom(s) == "line 502"
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    assert s.watch is .Some(.Logs { tail, .. }) && tail == 1000
+    assert s.note == LOADING_OLDER
+    s.watch = .None
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    assert s.watch is .None
+    // One line arrived at the end meanwhile.
+    let _ = update(mut s, .Logged { id: "a1", lines: numbered(1, 1000) })
+    assert bottom(s) == "line 502" && s.note.is_empty()
+    let _ = on_key(mut s, key(terminal.KEY_UP))
+    assert bottom(s) == "line 501"
+    // Another container starts small again.
+    open_logs(mut s, "b2", "", "db")
+    assert s.watch is .Some(.Logs { tail, .. }) && tail == LOG_LINES
+}
+
+test "a short log has nothing older, and a long one stops at the most" {
+    let s = log_screen(numbered(0, 499))
+    s.watch = .None
+    for _ in 0..3 { let _ = on_key(mut s, key(terminal.KEY_HOME)) }
+    assert s.watch is .None && s.note.is_empty()
+    let long = log_screen(numbered(0, 5000))
+    long.log_tail = MOST_LOG_LINES
+    long.watch = .None
+    for _ in 0..2 { let _ = on_key(mut long, key(terminal.KEY_HOME)) }
+    assert long.watch is .None && long.note.contains("the most bdock shows")
+}
+
+test "a search without an older match loads more lines and stays on its line" {
+    let lines = numbered(500, 499)
+    lines.push("hit")
+    let s = log_screen(lines)
+    typing(mut s, "/hit")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    assert s.find_at == 499
+    s.watch = .None
+    let _ = on_key(mut s, key('n'))
+    assert s.watch is .Some(.Logs { tail, .. }) && tail == 1000 && s.note.contains("press n to look again")
+    let more = numbered(1, 499)
+    more.insert(3, "old hit")?
+    for l in numbered(500, 499) { more.push(l.clone()) }
+    more.push("hit")
+    let _ = update(mut s, .Logged { id: "a1", lines: more })
+    assert s.find_at == 999
+    let _ = on_key(mut s, key('n'))
+    assert s.find_at == 3
+}
+
+test "a project's logs go further back too" {
+    let entries: Vec<str> = []
+    for i in 1000..1500 { entries.push("$i web x$i") }
+    let s = project_screen(3, entries.clone())
+    s.watch = .None
+    for _ in 0..2 { let _ = on_key(mut s, key(terminal.KEY_HOME)) }
+    assert s.watch is .Some(.ProjectLogs { tail, .. }) && tail == 1000
+    let more: Vec<str> = []
+    for i in 900..1500 { more.push("$i web x$i") }
+    let _ = update(mut s, .ProjectLogged { project: "shop", logs: project_lines(more) })
+    assert bottom(s) == "web | x1002" && s.note.is_empty()
+}
+
+test "s on the logs saves the lines that are shown, and names the file safely" {
+    let s = log_screen(["hit one", "two"])
+    typing(mut s, "/hit")
+    let _ = on_key(mut s, key(terminal.KEY_ENTER))
+    typing(mut s, "fs")
+    assert s.job is .Some(.Save { lines, name, what }) && lines == ["hit one"] && name == "web" && what == "1 line"
+    let all = project_screen(3, ["1 web hi"])
+    typing(mut all, "s")
+    assert all.job is .Some(.Save { name, .. }) && name == "shop"
+    let none = log_screen([])
+    typing(mut none, "s")
+    assert none.job is .None && none.note == "There is no output to save yet"
+    assert save_name("web-1", "2027-01-01T17:30:56Z") == "bdock-web-1-20270101-173056.log"
+    assert save_name("../a b", "2027-01-01T17:30:56Z") == "bdock-..-a-b-20270101-173056.log"
+}
+
+test "settings survive a round trip, and a broken file means the usual ones" {
+    let orders: Vec<Sort> = [.Project, .Cpu, .Memory, .Status]
+    for sort in orders {
+        let k = Settings { sort, wrap: true, times: true }
+        assert settings_from(settings_text(k)) == k
+    }
+    for bad in ["", "{", "[]", "{\"sort\": 3, \"wrap\": \"yes\"}", "{\"sort\": \"size\"}"] {
+        assert settings_from(bad) == Settings {}
+    }
+    assert settings_path("/c", "/h") == "/c/bdock/settings.json"
+    assert settings_path("", "/h") == "/h/.config/bdock/settings.json"
+    assert settings_path("relative", "/h") == "/h/.config/bdock/settings.json"
+    assert settings_path("", "") == ""
+}
+
+test "a changed setting is written once, and read at the next start" {
+    provide { std.sys.MemFs } {
+        let place = "/h/.config/bdock/settings.json"
+        let s = two()
+        keep_settings(mut s, place)
+        assert !std.sys.Fs.exists(place)?
+        let _ = on_key(mut s, key('b'))
+        keep_settings(mut s, place)
+        assert read_settings(place) == Settings { sort: .Cpu }
+        let next = State {}
+        use_settings(mut next, read_settings(place))
+        assert next.sort is .Cpu && next.kept == s.kept
+        // Without a place it goes on without a word.
+        let _ = on_key(mut s, key('b'))
+        keep_settings(mut s, "")
+        assert s.note.is_empty()
+    }
+}
+
+test "bdock ls --json keeps Docker's values and is safe to print" {
+    assert ls_json([]) == "[]\n"
+    let c = in_project("a1", "web", "shop \"x\"\n\u{9b}")
+    let out = ls_json([c.clone(), c])
+    for b in std.bytes.of_str(out) { assert b < 127 }
+    // Docker's own list parser reads it: the fields it looks for have other names, but not the count.
+    assert bdock.docker.parse_containers(std.bytes.of_str(out))?.len() == 2
+    assert out.contains("{\"id\": \"a1\", \"name\": \"web\", \"image\": \"nginx\", \"state\": \"running\"")
+    assert out.contains("\"project\": \"shop \\\"x\\\"\\n\\u009b\"}")
 }

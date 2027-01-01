@@ -1,7 +1,14 @@
 /// The log screen: following, searching, filtering and copying the logs of a container or a project.
 namespace bdock
 
+/// How many lines the log screen starts with, and how many more each step further back adds.
 const LOG_LINES: u64 = 500
+
+/// The most lines it goes back. Docker sends all of them again on every refresh.
+const MOST_LOG_LINES: u64 = 5_000
+
+/// The note while older lines are on their way.
+const LOADING_OLDER: str = "Loading older lines..."
 
 /// One row of the log screen: bytes `from` to `to` of log line `line`.
 @derive(Copy)
@@ -16,7 +23,7 @@ pub fn log_window(total: u64, rows: u64, up: u64) -> (u64, u64) {
     (if to > rows { to - rows } else { 0 }, to)
 }
 
-/// How many lines `new` adds after the end of `old`. Docker only returns the last `LOG_LINES`, so
+/// How many lines `new` adds after the end of `old`. Docker only returns the last lines, so
 /// lines may also have dropped off the start. When none of `old` is left, every line is new.
 pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
     for dropped in 0..old.len() {
@@ -32,6 +39,23 @@ pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
         if same { return new.len() - kept }
     }
     new.len()
+}
+
+/// How many lines `new` has before the start of `old`, when all of `old` is still in it: older lines
+/// that were asked for. `.None` when some of `old` has dropped off.
+pub fn came_before(old: Vec<str>, new: Vec<str>) -> Option<u64> {
+    if old.len() > new.len() { return .None }
+    for front in 0..new.len() - old.len() + 1 {
+        let same = true
+        for i in 0..old.len() {
+            if old[i] != new[front + i] {
+                same = false
+                break
+            }
+        }
+        if same { return .Some(front) }
+    }
+    .None
 }
 
 /// Where line `at` of the project log `old` is in `new`, or the first line after it that is still
@@ -243,32 +267,50 @@ fn log_hints(s: State) -> Vec<tui.kit.KeyHint> {
     if !s.find.is_empty() {
         let keys: Vec<tui.kit.KeyHint> = [hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("f", "filter")]
         let rest: Vec<tui.kit.KeyHint> = [hint("c", "copy"), hint("esc", "end search"), hint("?", "keys"), hint("q", "quit")]
-        return with_extra(s, keys, hint("end", "follow"), rest)
+        return with_extras(s, keys, [hint("end", "follow")], rest)
     }
     let keys: Vec<tui.kit.KeyHint> = [
         hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("c", "copy"), hint("w", "wrap"),
     ]
-    with_extra(s, keys, hint("t", "times"), [hint("esc", "back"), hint("?", "keys"), hint("q", "quit")])
+    let rest: Vec<tui.kit.KeyHint> = [hint("esc", "back"), hint("?", "keys"), hint("q", "quit")]
+    with_extras(s, keys, [hint("t", "times"), hint("s", "save")], rest)
 }
 
-/// `keys` and `rest`, with `extra` between them if all of it fits on the screen.
-fn with_extra(
-    s: State, keys: Vec<tui.kit.KeyHint>, extra: tui.kit.KeyHint, rest: Vec<tui.kit.KeyHint>,
+/// `keys` and `rest`, with as many of `extras` between them, from the first on, as fit on the screen.
+fn with_extras(
+    s: State, move keys: Vec<tui.kit.KeyHint>, extras: Vec<tui.kit.KeyHint>, rest: Vec<tui.kit.KeyHint>,
 ) -> Vec<tui.kit.KeyHint> {
-    let all = keys.clone()
-    all.push(extra.clone())
+    let all = keys
+    for e in extras {
+        // The two columns are the gap before it.
+        let wide = hints_width(all) + 2 + hints_width([e.clone()]) + 2 + hints_width(rest)
+        if wide + 2 > s.cols { break }
+        all.push(e.clone())
+    }
     for k in rest { all.push(k.clone()) }
-    if hints_width(all) + 2 <= s.cols { return all }
-    let less = keys.clone()
-    for k in rest { less.push(k.clone()) }
-    less
+    all
 }
 
 // ---- Updating
 
 /// What the log screen follows.
 fn log_watch(s: State) -> Watch {
-    if s.log_project.is_empty() { .Logs(s.log_id.clone()) } else { .ProjectLogs(s.log_project.clone()) }
+    if s.log_project.is_empty() { .Logs { id: s.log_id.clone(), tail: s.log_tail } } else { .ProjectLogs { project: s.log_project.clone(), tail: s.log_tail } }
+}
+
+/// Whether Docker may have lines older than those on the log screen: it sent as many as were asked for.
+fn has_older(s: State) -> bool { s.log_lines.len() >= s.log_tail }
+
+/// Asks for older lines, when there can be any. Says so with `note`, or why it cannot go further back.
+/// While they are on their way there are fewer lines than asked for, so pressing on asks only once.
+fn load_older(mut s: State, note: str) {
+    if s.log_tail >= MOST_LOG_LINES {
+        say(mut s, "These are the latest $MOST_LOG_LINES lines, the most bdock shows", false)
+        return
+    }
+    s.log_tail = std.num.min(s.log_tail + LOG_LINES, MOST_LOG_LINES)
+    s.watch = .Some(log_watch(s))
+    say(mut s, note, false)
 }
 
 /// Opens the log screen on container `id`, or on all of `project` when that is not "".
@@ -283,6 +325,7 @@ fn open_logs(mut s: State, id: str, project: str, name: str) {
     s.log_missed = ""
     s.log_up = 0
     s.log_left = 0
+    s.log_tail = LOG_LINES
     s.find = ""
     s.log_only = false
     let watch = log_watch(s)
@@ -318,6 +361,7 @@ fn show_project_logs(mut s: State, logs: bdock.docker.ProjectLogs) {
     s.log_times = times
     s.log_keys = keys
     s.log_missed = one_line(std.text.join(logs.missed, ", "))
+    if s.note == LOADING_OLDER { s.note = "" }
     lay_out(mut s, hold)
 }
 
@@ -329,17 +373,23 @@ fn show_logs(mut s: State, move lines: Vec<str>) {
         fresh.push(terminal.sanitize(l.text))
         times.push(l.at.clone())
     }
-    // Hold the view and the search on their lines, which move up as older ones drop off
-    // the start.
-    let dropped = s.log_keys.len() + grown(s.log_keys, lines) - lines.len()
+    // Hold the view and the search on their lines, which move down as older ones are loaded, and up
+    // as they drop off the start.
     let hold = held(s)
-    if hold is .Some((line, byte)) {
-        hold = .Some(if line >= dropped { (line - dropped, byte) } else { (0, 0) })
+    if came_before(s.log_keys, lines) is .Some(front) {
+        if hold is .Some((line, byte)) { hold = .Some((line + front, byte)) }
+        if !s.find.is_empty() && !s.log_keys.is_empty() { s.find_at += front }
+    } else {
+        let dropped = s.log_keys.len() + grown(s.log_keys, lines) - lines.len()
+        if hold is .Some((line, byte)) {
+            hold = .Some(if line >= dropped { (line - dropped, byte) } else { (0, 0) })
+        }
+        if !s.find.is_empty() { s.find_at = if s.find_at > dropped { s.find_at - dropped } else { 0 } }
     }
-    if !s.find.is_empty() { s.find_at = if s.find_at > dropped { s.find_at - dropped } else { 0 } }
     s.log_lines = fresh
     s.log_times = times
     s.log_keys = lines
+    if s.note == LOADING_OLDER { s.note = "" }
     lay_out(mut s, hold)
 }
 
@@ -426,25 +476,36 @@ fn start_search(mut s: State) {
     end_search(mut s)
 }
 
-/// Copies every log line bdock has, not only those on the screen, as they are shown: without the
-/// lines that `log_only` hides, with their times if they have them, and never wrapped.
-fn copy_logs(mut s: State) {
+/// Every log line bdock has, not only those on the screen, as they are shown: without the lines that
+/// `log_only` hides, with their times if they have them, and never wrapped.
+fn shown_lines(s: State) -> Vec<str> {
     let lines: Vec<str> = []
     for i in only_lines(s) {
         let time = if s.log_stamps { time_text(s.log_times[i]) } else { "" }
         lines.push(if time.is_empty() { s.log_lines[i].clone() } else { "$time ${s.log_lines[i]}" })
     }
+    lines
+}
+
+/// Copies the log to the clipboard, or saves it to a file.
+fn take_logs(mut s: State, save: bool) {
+    let lines = shown_lines(s)
     let n = lines.len()
+    let verb = if save { "save" } else { "copy" }
     if n == 0 && s.log_only {
-        say(mut s, "No line has ${s.find} any more, so there is nothing to copy. Press Esc to show all lines", true)
+        say(mut s, "No line has ${s.find} any more, so there is nothing to $verb. Press Esc to show all lines", true)
         return
     }
     if n == 0 {
-        say(mut s, "There is no output to copy yet", true)
+        say(mut s, "There is no output to $verb yet", true)
         return
     }
     let what = if n == 1 { "1 line" } else { "$n lines" }
-    let job: Job = .Copy { lines, copied: "Copied $what of ${s.log_name} to the clipboard" }
+    let job: Job = if save {
+        .Save { lines, name: if s.log_project.is_empty() { s.log_name.clone() } else { s.log_project.clone() }, what }
+    } else {
+        .Copy { lines, copied: "Copied $what of ${s.log_name} to the clipboard" }
+    }
     request_job(mut s, move job)
 }
 
@@ -457,7 +518,11 @@ fn on_log_key(mut s: State, ev: terminal.Event) -> tui.Action {
         return .Redraw
     }
     if is_key(ev, 'c') {
-        copy_logs(mut s)
+        take_logs(mut s, false)
+        return .Redraw
+    }
+    if is_key(ev, 's') {
+        take_logs(mut s, true)
         return .Redraw
     }
     if is_key(ev, 'f') && s.find.is_empty() {
@@ -482,6 +547,9 @@ fn on_log_key(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         if hit is .Some(at) {
             show_found(mut s, at)
+        } else if older && has_older(s) && s.log_tail < MOST_LOG_LINES {
+            let n = s.log_lines.len()
+            load_older(mut s, "No older line in these $n has ${s.find}. Loading more, press n to look again")
         } else {
             say(mut s, if older { "No older line with ${s.find}" } else { "No newer line with ${s.find}" }, true)
         }
@@ -490,6 +558,12 @@ fn on_log_key(mut s: State, ev: terminal.Event) -> tui.Action {
     let total = s.log_rows.len()
     let most = if total > s.rows { total - s.rows } else { 0 }
     let up = s.log_up
+    // Already at the top, so going up asks for what came before.
+    if up == most && has_older(s)
+        && (is_key(ev, terminal.KEY_UP) || is_key(ev, terminal.KEY_PAGE_UP) || is_key(ev, terminal.KEY_HOME)) {
+        load_older(mut s, LOADING_OLDER)
+        return .Redraw
+    }
     if is_key(ev, terminal.KEY_UP) { up += 1 }
     if is_key(ev, terminal.KEY_PAGE_UP) { up += s.rows }
     if is_key(ev, terminal.KEY_HOME) { up = most }

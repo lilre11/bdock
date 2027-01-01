@@ -15,9 +15,10 @@ const OPEN_PATIENCE_NS: u64 = 3_000_000_000
 /// What the refresher should keep up to date.
 pub enum Watch {
     List
-    Logs { id: str }
+    /// The last `tail` log lines of a container.
+    Logs { id: str, tail: u64 }
     /// The logs of every container of a Compose project together.
-    ProjectLogs { project: str }
+    ProjectLogs { project: str, tail: u64 }
     Details { id: str }
     /// Nothing to refresh: `measurer` measures disk use once per request, because it is slow.
     Disk
@@ -37,6 +38,8 @@ pub enum Job {
     Open { url: str, opened: str }
     /// Puts `lines` on the clipboard. `copied` is the note once they are there.
     Copy { lines: Vec<str>, copied: str }
+    /// Writes `lines`, the log of `name`, to a new file. `what` says how many they are.
+    Save { lines: Vec<str>, name: str, what: str }
     /// Deletes a volume that no container used when disk use was measured.
     Volume { name: str }
     /// Deletes an image that no container was made from when disk use was measured. It carries the
@@ -187,6 +190,8 @@ pub struct State {
     pub log_only: bool = false
     /// Rows scrolled up from the end; 0 follows new output.
     pub log_up: u64 = 0
+    /// How many lines to ask Docker for. It grows while the user goes further back.
+    pub log_tail: u64 = LOG_LINES
     /// Columns scrolled right, to read long lines.
     pub log_left: u64 = 0
     /// The user is typing after `/`: `list_find` on the list, `find_text` on the logs.
@@ -223,6 +228,8 @@ pub struct State {
     /// Work for the background tasks, sent after each event.
     pub watch: Option<Watch> = .None
     pub job: Option<Job> = .None
+    /// The settings as they are on disk, to save them only when they change.
+    pub kept: Settings = Settings {}
     /// A shell to open once the screen has closed.
     pub shell: Option<Shell> = .None
 }
@@ -484,14 +491,16 @@ pub fn help_lines(screen: Screen, cols: u64) -> Vec<Line> {
         ],
         .Logs => [
             ("Up, Down", "Scroll. Page Up, Page Down and Home work too"),
+            ("Up", "At the top, load 500 older lines, up to 5000 in all"),
             ("Left, Right", "Show the rest of long lines"),
             ("End", "Follow new lines again"),
-            ("/", "Find text in the last 500 lines"),
+            ("/", "Find text in the lines loaded so far"),
             ("n, N", "Go to the next older or newer line with it"),
             ("f", "Show only the lines with it, or all lines again"),
             ("w", "Wrap long lines, or cut them off again"),
             ("t", "Show or hide the time of each line, in UTC"),
-            ("c", "Copy the lines, up to 500, to the clipboard. With f, only those"),
+            ("c", "Copy the lines to the clipboard. With f, only those with the text"),
+            ("s", "Save the same lines to a file, in the folder bdock started in"),
             ("Esc", "Show all lines, end the search, then go back to the list"),
         ],
         .Disk => [
@@ -726,6 +735,7 @@ fn question(job: Job) -> (str, str, str) {
         // Never asked: opening a page and copying are harmless.
         .Open { url, .. } => ("Open $url?", "", "Open"),
         .Copy { .. } => ("Copy the log?", "", "Copy"),
+        .Save { .. } => ("Save the log?", "", "Save"),
         .Volume { name } => (
             "Remove volume ${one_line(name)}?",
             "Deletes this volume and every file in it, such as a database's data. No container uses it now. This cannot be undone.",
@@ -1121,13 +1131,14 @@ fn begin(mut s: State, move job: Job) {
         .Prune => "Cleaning up...",
         .Open { url, .. } => "Opening $url...",
         .Copy { .. } => "Copying...",
+        .Save { .. } => "Saving...",
         .Volume { name } => "Removing volume $name...",
         .Image { name, .. } => "Removing image $name...",
         .Network { name, .. } => "Removing network $name...",
     }
     s.busy = true
     s.unfinished = match job {
-        .Act { .. } | .Remove { .. } | .Open { .. } | .Copy { .. } | .Volume { .. } | .Image { .. } | .Network { .. } => "",
+        .Act { .. } | .Remove { .. } | .Open { .. } | .Copy { .. } | .Save { .. } | .Volume { .. } | .Image { .. } | .Network { .. } => "",
         .Project { name, .. } | .Group { name, .. } => "working on all of $name",
         .Prune => "cleaning up",
     }
@@ -1139,13 +1150,13 @@ fn answer_yes(mut s: State) {
     if std.mem.take(mut s.ask) is .Some(job) { begin(mut s, move job) }
 }
 
-/// Starting, opening a page and copying are harmless, so they happen at once. Everything else asks first.
+/// Starting, opening a page, copying and saving are harmless, so they happen at once. Everything else asks first.
 fn request_job(mut s: State, move job: Job) {
     let harmless = match job {
         .Act { verb, .. } => verb == "start",
         .Project { verb, .. } | .Group { verb, .. } => verb == "start",
         .Remove { .. } | .Prune | .Volume { .. } | .Image { .. } | .Network { .. } => false,
-        .Open { .. } | .Copy { .. } => true,
+        .Open { .. } | .Copy { .. } | .Save { .. } => true,
     }
     take_job(mut s, move job, !harmless)
 }
@@ -1647,9 +1658,9 @@ fn look(sock: str, w: Watch) -> Option<Msg> needs { std.sys.Unix, std.sys.Net, s
     try {
         match w {
             .List => .Some(.Listed(bdock.docker.containers(sock)?)),
-            .Logs(id) => .Some(.Logged { id: id.clone(), lines: bdock.docker.logs(sock, id, LOG_LINES)? }),
-            .ProjectLogs(project) => .Some(.ProjectLogged {
-                project: project.clone(), logs: bdock.docker.project_logs(sock, project, LOG_LINES)?,
+            .Logs { id, tail } => .Some(.Logged { id: id.clone(), lines: bdock.docker.logs(sock, id, tail)? }),
+            .ProjectLogs { project, tail } => .Some(.ProjectLogged {
+                project: project.clone(), logs: bdock.docker.project_logs(sock, project, tail)?,
             }),
             .Details(id) => .Some(.Detailed { id: id.clone(), details: bdock.docker.details(sock, id)? }),
             .Disk => .None,
@@ -1754,7 +1765,45 @@ fn copy_bytes(desk: Desk, lines: Vec<str>, copied: str) -> Msg needs { std.sys.P
     .Problem("Could not copy: $why")
 }
 
-fn work(sock: str, desk: Desk, job: Job) -> Msg needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
+/// The file name for a log of `name` saved at `at`, such as "2027-01-01T17:30:56Z". A project can have
+/// any name, so only characters that are safe in one are kept.
+pub fn save_name(name: str, at: str) -> str {
+    let safe = ""
+    for b in std.bytes.of_str(name) {
+        if safe.len() == 100 { break }
+        let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_'
+        std.text.push_scalar(mut safe, if fine { b.to_u32() } else { '-' })
+    }
+    "bdock-$safe-${at[0..4]}${at[5..7]}${at[8..10]}-${at[11..13]}${at[14..16]}${at[17..19]}.log"
+}
+
+/// Writes `lines` to a new file in the folder bdock started in. Never over an existing one, and only
+/// its owner can read it, because logs can hold secrets.
+fn save_lines(lines: Vec<str>, name: str, what: str) -> Msg needs { std.sys.Fs, std.sys.Clock } {
+    let file = save_name(name, std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall())))
+    let place = file.clone()
+    try {
+        place = std.path.join(std.sys.Fs.resolve(".")?, file)
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(place), .CreateNew, 0o600)?
+        let bytes = text_bytes(lines)
+        let wrote = try std.sys.Fs.write_all(fd, bytes.view_of())
+        let closed = try std.sys.Fs.close(move fd)
+        for r in [wrote, closed] {
+            if r is .Err(std.sys.IoError { kind, .. }) {
+                // Half a log would pass for a whole one.
+                return if (try std.sys.Fs.remove(place)).is_ok() {
+                    .Problem("Could not save to $place: ${kind.message()}")
+                } else {
+                    .Problem("Could not save all of it to $place: ${kind.message()}")
+                }
+            }
+        }
+        .Done("Saved $what to $place")
+    } catch { std.sys.IoError { kind, .. } => .Problem("Could not save to $place: ${kind.message()}") }
+}
+
+fn work(sock: str, desk: Desk, job: Job) -> Msg
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     try {
         match job {
             .Act { verb, id, name } => {
@@ -1776,6 +1825,7 @@ fn work(sock: str, desk: Desk, job: Job) -> Msg needs { std.sys.Unix, std.sys.Ne
             .Prune => .Done("Freed ${bdock.docker.size_text(bdock.docker.prune(sock)?)}"),
             .Open { url, opened } => open_page(desk, url, opened),
             .Copy { lines, copied } => copy_bytes(desk, lines, copied),
+            .Save { lines, name, what } => save_lines(lines, name, what),
             .Volume { name } => {
                 bdock.docker.remove_volume(sock, name)?
                 .Done("Removed volume $name")
@@ -1826,7 +1876,7 @@ fn samples(sock: str, ids: Vec<str>) -> Vec<bdock.docker.Sample> needs { std.sys
 /// memory, after sending the list so that the readings never hold it up.
 fn refresher(
     sock: str, watches: std.sync.Channel<Watch>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys, std.tasks.Tasks } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.TermWakeSys } {
     let before: Vec<bdock.docker.Sample> = []
     loop (now: Watch = .List) {
         if look(sock, now) is .Some(msg) {
@@ -1848,7 +1898,7 @@ fn refresher(
 
 fn worker(
     sock: str, desk: Desk, jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     while true {
         let job = jobs.recv() catch { _ => return }
         if inbox.send(work(sock, desk, job)) is .Err(_) { return }
@@ -1930,10 +1980,41 @@ fn open_shell(sock: str, sh: Shell) -> (str, bool) needs { std.sys.Process, std.
     }
 }
 
+/// The containers as a JSON array, for `bdock ls --json`. The values are exactly Docker's own, unlike in
+/// `ls_line`; what could harm a terminal is escaped.
+pub fn ls_json(items: Vec<bdock.docker.Container>) -> str {
+    let out = std.bytes.Bytes.new()
+    let how = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    out.push_str("[")
+    for i in 0..items.len() {
+        let c = items[i].clone()
+        out.push_str(if i == 0 { "\n  {" } else { ",\n  {" })
+        let first = true
+        for (key, value) in [
+            ("id", c.id), ("name", c.name), ("image", c.image), ("state", c.state), ("status", c.status),
+            ("ports", c.ports), ("project", c.project),
+        ] {
+            if !first { out.push_str(", ") }
+            first = false
+            std.json.push_str_with(mut out, key, how)
+            out.push_str(": ")
+            std.json.push_str_with(mut out, value, how)
+        }
+        out.push_str("}")
+    }
+    out.push_str(if items.is_empty() { "]\n" } else { "\n]\n" })
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// `bdock ls`: prints the containers and exits, for scripts and quick checks.
-fn print_list(sock: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+fn print_list(sock: str, json: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     try {
-        for c in bdock.docker.containers(sock)? { std.sys.Stdio.write_out(ls_line(c))? }
+        let items = bdock.docker.containers(sock)?
+        if json {
+            std.sys.Stdio.write_out(ls_json(items))?
+        } else {
+            for c in items { std.sys.Stdio.write_out(ls_line(c))? }
+        }
         0
     } catch {
         bdock.docker.Failed { message } => {
@@ -1950,13 +2031,13 @@ fn print_doctor(sock: str) -> u8
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let facts = bdock.doctor.gather(sock)
     let checks = bdock.doctor.examine(facts)
-    let _ = try std.sys.Stdio.write_out(terminal.sanitize(bdock.doctor.report("bdock $VERSION", facts, checks)))
-    if bdock.doctor.broken(checks) { 1 } else { 0 }
+    let wrote = try std.sys.Stdio.write_out(terminal.sanitize(bdock.doctor.report("bdock $VERSION", facts, checks)))
+    if wrote.is_err() || bdock.doctor.broken(checks) { 1 } else { 0 }
 }
 
 fn run_app(sock: str) -> u8
     needs {
-        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals,
+        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Signals,
         std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     // Ctrl-C and Ctrl-\ in a shell must reach the shell, not end bdock, which waits on the same
@@ -1972,7 +2053,7 @@ fn run_app(sock: str) -> u8
 /// Runs the screen, and a shell between two runs of it, until the user quits.
 fn run_screens(sock: str) -> u8
     needs {
-        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc,
+        std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc,
         std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     let config = tui.RunConfig { title: "bdock" }
@@ -1990,11 +2071,13 @@ fn run_screens(sock: str) -> u8
     let measures = std.sync.Channel.new<bool>(0)
     defer std.sync.Channel.release(move measures)
     let waker = wake.waker()
+    let place = settings_path(std.sys.Env.var("XDG_CONFIG_HOME") ?? "", std.sys.Env.var("HOME") ?? "")
     let state = State {}
+    use_settings(mut state, read_settings(place))
     let status: i32 = 0
     scope {
         let a = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { refresher(sock, watches, inbox, waker) } }
-        let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { worker(sock, desk, jobs, inbox, waker) } }
+        let b = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } { worker(sock, desk, jobs, inbox, waker) } }
         let c = fork { provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } { measurer(sock, measures, inbox, waker) } }
         // The background tasks and their channels outlive each run of the screen, which keeps the
         // selection, notes and readings. tui wants a new Runtime for every run.
@@ -2010,6 +2093,7 @@ fn run_screens(sock: str) -> u8
                 },
                 { mut s, ev, _ =>
                     let action = on_key(mut s, ev)
+                    keep_settings(mut s, place)
                     hand_over(mut s, watches, jobs, measures)
                     action
                 },
@@ -2062,13 +2146,13 @@ pub fn main() -> u8 {
         // An empty BDOCK_SOCKET falls back to the default socket instead of naming no socket.
         let sock = socket_from(std.sys.Env.var("BDOCK_SOCKET") ?? "")
         if args.is_empty() { return run_app(sock) }
-        if args.len() == 1 && args[0] == "ls" { return print_list(sock) }
+        if args.len() == 1 && args[0] == "ls" { return print_list(sock, false) }
+        if args.len() == 2 && args[0] == "ls" && args[1] == "--json" { return print_list(sock, true) }
         if args.len() == 1 && args[0] == "doctor" { return print_doctor(sock) }
         if args.len() == 1 && args[0] == "--version" {
-            let _ = try std.sys.Stdio.write_out("bdock $VERSION\n")
-            return 0
+            return if (try std.sys.Stdio.write_out("bdock $VERSION\n")).is_ok() { 0 } else { 1 }
         }
-        std.sys.Stdio.eprintln("usage: bdock              open the app\n       bdock ls           print the containers\n       bdock doctor       find out why Docker or bdock does not work\n       bdock --version    print the version")
+        std.sys.Stdio.eprintln("usage: bdock              open the app\n       bdock ls           print the containers\n       bdock ls --json    print them as JSON\n       bdock doctor       find out why Docker or bdock does not work\n       bdock --version    print the version")
         2
     }
 }
