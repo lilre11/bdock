@@ -4,7 +4,6 @@ namespace bdock
 /// The same as in package.blood, which a program cannot read. CI and release.sh compare the two.
 pub const VERSION: str = "0.8.0"
 
-const LOG_LINES: u64 = 500
 const REFRESH_NS: u64 = 1_500_000_000
 
 /// How long a clipboard tool may take to accept a copy, so that a stuck one does not hold up other work.
@@ -133,10 +132,6 @@ pub enum Show { All, Running, Stopped }
 /// The order of the list, as `b` steps through it. `Project` is the order of `items`.
 @derive(Copy, Eq)
 pub enum Sort { Project, Cpu, Memory, Status }
-
-/// One row of the log screen: bytes `from` to `to` of log line `line`.
-@derive(Copy)
-pub struct LogRow { pub line: u64, pub from: u64, pub to: u64 }
 
 pub struct State {
     pub screen: Screen = .List
@@ -325,221 +320,6 @@ fn draw_list(s: State, mut v: tui.View<Msg>) {
                 }
             }
             v.on_click(.Pick(i))
-        }
-    }
-}
-
-/// The first and one-past-last log row to show.
-pub fn log_window(total: u64, rows: u64, up: u64) -> (u64, u64) {
-    let most = if total > rows { total - rows } else { 0 }
-    let to = total - std.num.min(up, most)
-    (if to > rows { to - rows } else { 0 }, to)
-}
-
-/// How many lines `new` adds after the end of `old`. Docker only returns the last `LOG_LINES`, so
-/// lines may also have dropped off the start. When none of `old` is left, every line is new.
-pub fn grown(old: Vec<str>, new: Vec<str>) -> u64 {
-    for dropped in 0..old.len() {
-        let kept = old.len() - dropped
-        if kept > new.len() { continue }
-        let same = true
-        for i in 0..kept {
-            if old[dropped + i] != new[i] {
-                same = false
-                break
-            }
-        }
-        if same { return new.len() - kept }
-    }
-    new.len()
-}
-
-/// Where line `at` of the project log `old` is in `new`, or the first line after it that is still
-/// there. Unlike in one container's log, a line can arrive between two older ones, when one container
-/// was read just before the other wrote.
-pub fn moved_to(old: Vec<str>, new: Vec<str>, at: u64) -> u64 {
-    for i in at..old.len() {
-        for k in 0..new.len() { if new[k] == old[i] { return k } }
-    }
-    0
-}
-
-/// Where `line` starts without its first `cols` columns.
-pub fn skipped(line: str, cols: u64) -> u64 {
-    let at: u64 = 0
-    let gone: u64 = 0
-    while at < line.len() && gone < cols {
-        let next = std.text.next_grapheme(line, at)
-        gone += std.text.str_width(line[at..next])
-        at = next
-    }
-    at
-}
-
-/// The bytes of `line` that go on each row of `cols` columns. Unlike `wrap_text` it keeps every space,
-/// because in a log the indentation matters.
-pub fn wrap_at(line: str, cols: u64) -> Vec<(u64, u64)> {
-    let room = std.num.max(cols, 1)
-    // No character is wider than its bytes.
-    if line.len() <= room { return [(0, line.len())] }
-    let out: Vec<(u64, u64)> = []
-    let from: u64 = 0
-    let at: u64 = 0
-    let wide: u64 = 0
-    while at < line.len() {
-        let next = std.text.next_grapheme(line, at)
-        let w = std.text.str_width_range(line, at, next)
-        // A character wider than the whole row still gets one.
-        if wide + w > room && at > from {
-            out.push((from, at))
-            from = at
-            wide = 0
-        }
-        wide += w
-        at = next
-    }
-    out.push((from, line.len()))
-    out
-}
-
-/// The columns a timestamp takes: "2026-12-29 09:26:32Z" and a space.
-const TIME_COLS: u64 = 21
-
-/// Docker's timestamp as the logs show it, to the second and in UTC, or "" when `at` is not one.
-pub fn time_text(at: str) -> str {
-    if !bdock.docker.is_stamp(std.bytes.of_str(at)) { return "" }
-    "${at[0..10]} ${at[11..19]}Z"
-}
-
-/// The columns left for the text of a log line.
-fn log_text_cols(s: State) -> u64 {
-    if !s.log_stamps { return s.cols }
-    if s.cols > TIME_COLS + 10 { s.cols - TIME_COLS } else { 10 }
-}
-
-/// How far right the logs can scroll: just enough to show the end of the longest line.
-fn most_left(s: State) -> u64 {
-    if s.log_wrap { return 0 }
-    let widest: u64 = 0
-    for r in s.log_rows { widest = std.num.max(widest, std.text.str_width(s.log_lines[r.line])) }
-    let room = log_text_cols(s)
-    if widest > room { widest - room } else { 0 }
-}
-
-/// The line and byte where the bottom row starts, or `.None` while following.
-fn held(s: State) -> Option<(u64, u64)> {
-    if s.log_up == 0 || s.log_rows.is_empty() { return .None }
-    let (_, to) = log_window(s.log_rows.len(), s.rows, s.log_up)
-    if to == 0 { return .None }
-    let r = s.log_rows[to - 1]
-    .Some((r.line, r.from))
-}
-
-/// The row that holds byte `byte` of line `line`, or the last one before it when that is not shown.
-fn row_at(s: State, line: u64, byte: u64) -> u64 {
-    let at: u64 = 0
-    for i in 0..s.log_rows.len() {
-        let r = s.log_rows[i]
-        if r.line > line || (r.line == line && r.from > byte) { break }
-        at = i
-    }
-    at
-}
-
-/// Makes `log_rows` again, after a change to the lines, the width or what is shown. The row at
-/// `hold` stays at the bottom of the screen; without one it follows the end.
-fn lay_out(mut s: State, hold: Option<(u64, u64)>) {
-    let cols = log_text_cols(s)
-    let rows: Vec<LogRow> = []
-    for i in 0..s.log_lines.len() {
-        if s.log_only && find_in(s.log_lines[i], s.find, 0) is .None { continue }
-        if s.log_wrap {
-            for (from, to) in wrap_at(s.log_lines[i], cols) { rows.push(LogRow { line: i, from, to }) }
-        } else {
-            rows.push(LogRow { line: i, from: 0, to: s.log_lines[i].len() })
-        }
-    }
-    s.log_rows = rows
-    s.log_laid = cols
-    s.log_up = 0
-    let total = s.log_rows.len()
-    if hold is .Some((line, byte)) && total > s.rows {
-        s.log_up = std.num.min(total - 1 - row_at(s, line, byte), total - s.rows)
-    }
-    s.log_left = std.num.min(s.log_left, most_left(s))
-}
-
-/// Where `needle` next occurs in `line`, from byte `from` on. Capital A to Z and small letters count as
-/// the same; that keeps every byte in its place, so the result is a position in `line` itself.
-pub fn find_in(line: str, needle: str, from: u64) -> Option<u64> {
-    if needle.is_empty() { return .None }
-    (try std.text.find_from(std.text.ascii_lower_str(line), std.text.ascii_lower_str(needle), from)).ok()
-}
-
-/// The parts of `line[from..to]` that belong to a `needle`. It looks in the whole line, because one can
-/// go on across the edge of a row.
-pub fn found_in(line: str, needle: str, from: u64, to: u64) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    if needle.is_empty() { return out }
-    // Changed to small letters once: a long line can have thousands of matches.
-    let low = std.text.ascii_lower_str(line)
-    let small = std.text.ascii_lower_str(needle)
-    let at: u64 = 0
-    while (try std.text.find_from(low, small, at)).ok() is .Some(hit) {
-        if hit >= to { break }
-        at = hit + small.len()
-        if at > from { out.push((std.num.max(hit, from), std.num.min(at, to))) }
-    }
-    out
-}
-
-/// `line[start..end]` with `hits` highlighted, most strongly on the line the search is on.
-fn draw_found(line: str, start: u64, end: u64, hits: Vec<(u64, u64)>, here: bool, mut v: tui.View<Msg>) {
-    let plain: tui.Style = .{ foreground: v.theme().text.foreground }
-    let color = if here { v.theme().accent.foreground } else { v.theme().text.foreground }
-    let hit: tui.Style = .{ foreground: color, reverse: true, bold: here }
-    v.rich(.{ width: .Fill }) { mut v =>
-        let at = start
-        for (from, to) in hits {
-            if from > at { v.span(line[at..from], plain) }
-            v.span(line[from..to], hit)
-            at = to
-        }
-        if at < end { v.span(line[at..end], plain) }
-    }
-}
-
-fn draw_log_text(s: State, r: LogRow, mut v: tui.View<Msg>) {
-    let line = s.log_lines[r.line]
-    let from = if s.log_wrap { r.from } else { skipped(line, s.log_left) }
-    let hits = found_in(line, s.find, from, r.to)
-    if hits.is_empty() {
-        v.text(line[from..r.to], .{ width: .Fill })
-    } else {
-        draw_found(line, from, r.to, hits, r.line == s.find_at, mut v)
-    }
-}
-
-fn draw_logs(s: State, mut v: tui.View<Msg>) {
-    if s.log_only && s.log_rows.is_empty() {
-        v.text("No line has ${one_line(s.find)} any more. Press Esc to show all lines.", .{ dim: true })
-        return
-    }
-    if s.log_lines.is_empty() {
-        v.text("No output yet.", .{ dim: true })
-        return
-    }
-    let (from, to) = log_window(s.log_rows.len(), s.rows, s.log_up)
-    for i in from..to {
-        let r = s.log_rows[i]
-        if s.log_stamps {
-            v.row(.{ width: .Fill }) { mut v =>
-                let time = if r.from == 0 { time_text(s.log_times[r.line]) } else { "" }
-                v.text(time, .{ width: .Fixed(TIME_COLS.to_u16()), dim: true })
-                draw_log_text(s, r, mut v)
-            }
-        } else {
-            draw_log_text(s, r, mut v)
         }
     }
 }
@@ -822,39 +602,6 @@ fn hints_fit(s: State, down: bool, more: Extras) -> bool {
     hints_width(list_hints(s, down, more)) + 2 <= s.cols
 }
 
-/// The hints of the log screen. Those that a narrow screen leaves out still work, and `?` names them.
-fn log_hints(s: State) -> Vec<tui.kit.KeyHint> {
-    if s.finding { return [hint("enter", "find"), hint("esc", "cancel")] }
-    if s.log_only {
-        return [
-            hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("end", "follow"),
-            hint("c", "copy"), hint("esc", "all lines"), hint("?", "keys"), hint("q", "quit"),
-        ]
-    }
-    if !s.find.is_empty() {
-        let keys: Vec<tui.kit.KeyHint> = [hint("n", "older"), hint("N", "newer"), hint("/", "find"), hint("f", "filter")]
-        let rest: Vec<tui.kit.KeyHint> = [hint("c", "copy"), hint("esc", "end search"), hint("?", "keys"), hint("q", "quit")]
-        return with_extra(s, keys, hint("end", "follow"), rest)
-    }
-    let keys: Vec<tui.kit.KeyHint> = [
-        hint("arrows", "scroll"), hint("end", "follow"), hint("/", "find"), hint("c", "copy"), hint("w", "wrap"),
-    ]
-    with_extra(s, keys, hint("t", "times"), [hint("esc", "back"), hint("?", "keys"), hint("q", "quit")])
-}
-
-/// `keys` and `rest`, with `extra` between them if all of it fits on the screen.
-fn with_extra(
-    s: State, keys: Vec<tui.kit.KeyHint>, extra: tui.kit.KeyHint, rest: Vec<tui.kit.KeyHint>,
-) -> Vec<tui.kit.KeyHint> {
-    let all = keys.clone()
-    all.push(extra.clone())
-    for k in rest { all.push(k.clone()) }
-    if hints_width(all) + 2 <= s.cols { return all }
-    let less = keys.clone()
-    for k in rest { less.push(k.clone()) }
-    less
-}
-
 fn hints(s: State) -> Vec<tui.kit.KeyHint> {
     if s.ask is .Some(_) { return [hint("y", "yes"), hint("n", "cancel")] }
     if s.ports is .Some(_) { return [hint("enter", "open"), hint("1-9", "open"), hint("esc", "cancel")] }
@@ -904,13 +651,6 @@ fn hints(s: State) -> Vec<tui.kit.KeyHint> {
             keys
         },
     }
-}
-
-/// The log lines on the screen and off it, without those that `log_only` hides.
-fn only_lines(s: State) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for r in s.log_rows { if r.from == 0 { out.push(r.line) } }
-    out
 }
 
 fn title(s: State) -> str {
@@ -1217,61 +957,6 @@ fn set_filter(mut s: State, show: Show, move text: str) {
     }
 }
 
-/// What the log screen follows.
-fn log_watch(s: State) -> Watch {
-    if s.log_project.is_empty() { .Logs(s.log_id.clone()) } else { .ProjectLogs(s.log_project.clone()) }
-}
-
-/// Opens the log screen on container `id`, or on all of `project` when that is not "".
-fn open_logs(mut s: State, id: str, project: str, name: str) {
-    s.log_id = id.clone()
-    s.log_project = project.clone()
-    s.log_name = one_line(name)
-    s.log_lines = []
-    s.log_times = []
-    s.log_keys = []
-    s.log_rows = []
-    s.log_missed = ""
-    s.log_up = 0
-    s.log_left = 0
-    s.find = ""
-    s.log_only = false
-    let watch = log_watch(s)
-    go(mut s, .Logs, move watch)
-}
-
-/// Puts new project logs on the screen, each line behind its container's name.
-fn show_project_logs(mut s: State, logs: bdock.docker.ProjectLogs) {
-    let wide: u64 = 0
-    for l in logs.lines { wide = std.num.max(wide, std.text.str_width(one_line(l.name))) }
-    let fresh: Vec<str> = []
-    let times: Vec<str> = []
-    let keys: Vec<str> = []
-    for l in logs.lines {
-        let name = one_line(l.name)
-        while std.text.str_width(name) < wide { name = "$name " }
-        fresh.push("$name | ${terminal.sanitize(l.text)}")
-        times.push(l.at.clone())
-        // Two lines of one container can have the same time.
-        let id = "${l.at} ${l.name}"
-        if !keys.is_empty() && keys[keys.len() - 1].starts_with(id) { id = "${keys[keys.len() - 1]}+" }
-        keys.push(id)
-    }
-    // Hold the view and the search on their lines, wherever new ones arrive.
-    let hold = held(s)
-    if hold is .Some((line, byte)) {
-        let now = moved_to(s.log_keys, keys, line)
-        let same = now < keys.len() && keys[now] == s.log_keys[line]
-        hold = .Some((now, if same { byte } else { 0 }))
-    }
-    if !s.find.is_empty() { s.find_at = moved_to(s.log_keys, keys, s.find_at) }
-    s.log_lines = fresh
-    s.log_times = times
-    s.log_keys = keys
-    s.log_missed = one_line(std.text.join(logs.missed, ", "))
-    lay_out(mut s, hold)
-}
-
 pub fn update(mut s: State, move msg: Msg) -> tui.Action {
     match move msg {
         .Listed(items) => {
@@ -1281,26 +966,7 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
             if s.screen != .Disk { s.offline = "" }
         }
         .Logged { id, lines } => {
-            if id == s.log_id {
-                let fresh: Vec<str> = []
-                let times: Vec<str> = []
-                for l in bdock.docker.stamped("", lines) {
-                    fresh.push(terminal.sanitize(l.text))
-                    times.push(l.at.clone())
-                }
-                // Hold the view and the search on their lines, which move up as older ones drop off
-                // the start.
-                let dropped = s.log_keys.len() + grown(s.log_keys, lines) - lines.len()
-                let hold = held(s)
-                if hold is .Some((line, byte)) {
-                    hold = .Some(if line >= dropped { (line - dropped, byte) } else { (0, 0) })
-                }
-                if !s.find.is_empty() { s.find_at = if s.find_at > dropped { s.find_at - dropped } else { 0 } }
-                s.log_lines = fresh
-                s.log_times = times
-                s.log_keys = lines
-                lay_out(mut s, hold)
-            }
+            if id == s.log_id { show_logs(mut s, lines) }
             if s.screen != .Disk { s.offline = "" }
         }
         .ProjectLogged { project, logs } => {
@@ -1381,89 +1047,6 @@ pub fn update(mut s: State, move msg: Msg) -> tui.Action {
         .No => s.ask = .None,
     }
     .Redraw
-}
-
-/// The nearest line with the search text, from line `from` on towards newer lines, or up to and
-/// including it towards older ones.
-fn nearest(s: State, from: u64, older: bool) -> Option<u64> {
-    if older {
-        let i = std.num.min(from + 1, s.log_lines.len())
-        while i > 0 {
-            i -= 1
-            if find_in(s.log_lines[i], s.find, 0) is .Some(_) { return .Some(i) }
-        }
-    } else {
-        for i in from..s.log_lines.len() {
-            if find_in(s.log_lines[i], s.find, 0) is .Some(_) { return .Some(i) }
-        }
-    }
-    .None
-}
-
-/// Puts the search on line `at` and scrolls there.
-fn show_found(mut s: State, at: u64) {
-    s.find_at = at
-    let pos = find_in(s.log_lines[at], s.find, 0) ?? 0
-    // A line can take more rows than the screen has, so go to the row its first match is on.
-    let row = row_at(s, at, pos)
-    let total = s.log_rows.len()
-    let most = if total > s.rows { total - s.rows } else { 0 }
-    let (from, to) = log_window(total, s.rows, s.log_up)
-    if row < from || row >= to {
-        let end = std.num.min(row + s.rows / 2 + 1, total)
-        s.log_up = std.num.min(total - end, most)
-    }
-    // Following would soon push the row off the screen, so pause, unless that hides the row itself.
-    if s.log_up == 0 && most > 0 && row + 1 < total { s.log_up = 1 }
-    if !s.log_wrap {
-        let room = log_text_cols(s)
-        let left = std.text.str_width(s.log_lines[at][0..pos])
-        let right = left + std.text.str_width(s.find)
-        if left < s.log_left || right > s.log_left + room {
-            s.log_left = if right <= room { 0 } else { std.num.min(left - std.num.min(left, room / 3), most_left(s)) }
-        }
-    }
-    let nth: u64 = 0
-    let count: u64 = 0
-    for i in 0..s.log_lines.len() {
-        if find_in(s.log_lines[i], s.find, 0) is .Some(_) {
-            count += 1
-            if i <= at { nth += 1 }
-        }
-    }
-    say(mut s, "Line $nth of $count with ${s.find}", false)
-}
-
-/// Ends the search, and with it the filter on its lines.
-fn end_search(mut s: State) {
-    let hold = held(s)
-    s.find = ""
-    s.log_only = false
-    lay_out(mut s, hold)
-}
-
-/// Searches for what was typed: first at or above the bottom of the screen, then below it.
-fn start_search(mut s: State) {
-    s.finding = false
-    s.note = ""
-    if s.find_text.is_empty() {
-        end_search(mut s)
-        return
-    }
-    let hold = held(s)
-    // While following, the last line counts as the bottom one, even when the filter hides it.
-    let to = if hold is .Some((line, _)) { line + 1 } else { s.log_lines.len() }
-    s.find = s.find_text.clone()
-    let hit: Option<u64> = .None
-    if to > 0 { hit = nearest(s, to - 1, true) }
-    if hit is .None { hit = nearest(s, to, false) }
-    if hit is .Some(at) {
-        lay_out(mut s, hold)
-        show_found(mut s, at)
-        return
-    }
-    say(mut s, "None of these ${s.log_lines.len()} lines has ${s.find}", true)
-    end_search(mut s)
 }
 
 /// The character `ev` types, if it types one.
@@ -1699,28 +1282,6 @@ pub fn clip_bytes(lines: Vec<str>) -> Vec<u8> {
         }
     }
     out
-}
-
-/// Copies every log line bdock has, not only those on the screen, as they are shown: without the
-/// lines that `log_only` hides, with their times if they have them, and never wrapped.
-fn copy_logs(mut s: State) {
-    let lines: Vec<str> = []
-    for i in only_lines(s) {
-        let time = if s.log_stamps { time_text(s.log_times[i]) } else { "" }
-        lines.push(if time.is_empty() { s.log_lines[i].clone() } else { "$time ${s.log_lines[i]}" })
-    }
-    let n = lines.len()
-    if n == 0 && s.log_only {
-        say(mut s, "No line has ${s.find} any more, so there is nothing to copy. Press Esc to show all lines", true)
-        return
-    }
-    if n == 0 {
-        say(mut s, "There is no output to copy yet", true)
-        return
-    }
-    let what = if n == 1 { "1 line" } else { "$n lines" }
-    let job: Job = .Copy { lines, copied: "Copied $what of ${s.log_name} to the clipboard" }
-    request_job(mut s, move job)
 }
 
 /// Opens the selected container's published port in the browser, if it runs and has one. With more
@@ -2076,59 +1637,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         s.detail_top = top
         return .Redraw
     }
-    // Compared as typed text, because some keyboards need Shift for a slash.
-    if typed(ev) is .Some(c) && c == '/' {
-        s.finding = true
-        s.find_text = ""
-        return .Redraw
-    }
-    if is_key(ev, 'c') {
-        copy_logs(mut s)
-        return .Redraw
-    }
-    if is_key(ev, 'f') && s.find.is_empty() {
-        say(mut s, "Search with / first, then f shows only the lines with it", true)
-        return .Redraw
-    }
-    if is_key(ev, 'f') || is_key(ev, 'w') || is_key(ev, 't') {
-        let hold = held(s)
-        if is_key(ev, 'f') { s.log_only = !s.log_only }
-        if is_key(ev, 'w') { s.log_wrap = !s.log_wrap }
-        if is_key(ev, 't') { s.log_stamps = !s.log_stamps }
-        lay_out(mut s, hold)
-        return .Redraw
-    }
-    if !s.find.is_empty() && (is_key(ev, 'n') || is_key(ev, 'N')) {
-        let older = is_key(ev, 'n')
-        let hit: Option<u64> = .None
-        if !older {
-            hit = nearest(s, s.find_at + 1, false)
-        } else if s.find_at > 0 {
-            hit = nearest(s, s.find_at - 1, true)
-        }
-        if hit is .Some(at) {
-            show_found(mut s, at)
-        } else {
-            say(mut s, if older { "No older line with ${s.find}" } else { "No newer line with ${s.find}" }, true)
-        }
-        return .Redraw
-    }
-    let total = s.log_rows.len()
-    let most = if total > s.rows { total - s.rows } else { 0 }
-    let up = s.log_up
-    if is_key(ev, terminal.KEY_UP) { up += 1 }
-    if is_key(ev, terminal.KEY_PAGE_UP) { up += s.rows }
-    if is_key(ev, terminal.KEY_HOME) { up = most }
-    if is_key(ev, terminal.KEY_DOWN) { up = if up > 0 { up - 1 } else { 0 } }
-    if is_key(ev, terminal.KEY_PAGE_DOWN) { up = if up > s.rows { up - s.rows } else { 0 } }
-    if is_key(ev, terminal.KEY_END) { up = 0 }
-    s.log_up = std.num.min(up, most)
-    let left = s.log_left
-    let step = log_text_cols(s) / 2 + 1
-    if is_key(ev, terminal.KEY_RIGHT) { left += step }
-    if is_key(ev, terminal.KEY_LEFT) { left = if left > step { left - step } else { 0 } }
-    s.log_left = std.num.min(left, most_left(s))
-    .Redraw
+    on_log_key(mut s, ev)
 }
 
 // ---- Background tasks

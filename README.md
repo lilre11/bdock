@@ -134,6 +134,7 @@ Pushing a version tag, such as `v0.6.0`, makes GitHub run it and draft a release
 | --- | --- |
 | `docker.blood` | The Docker client: HTTP over a Unix socket, and reading the replies |
 | `main.blood` | The app: screens, keys and background tasks |
+| `logs.blood` | The log screen |
 | `doctor.blood` | The checks of `bdock doctor` |
 | `*_tests.blood` | Tests. They need no Docker |
 
