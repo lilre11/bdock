@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 872 365" width="872" height="365" role="img" aria-label="bdock showing the logs of the whole shop project with their times, in a search for the word error">
+<rect width="100%" height="100%" rx="8" fill="#0f1216"/><circle cx="18" cy="16" r="5" fill="#3a424b"/><circle cx="36" cy="16" r="5" fill="#3a424b"/><circle cx="54" cy="16" r="5" fill="#3a424b"/>
+<g font-family="Cascadia Mono,Consolas,Menlo,DejaVu Sans Mono,monospace" font-size="14" xml:space="preserve">
+<text x="24.4" y="52.0" textLength="33.6" fill="#dee2e7" font-weight="700">Logs</text>
+<text x="74.8" y="52.0" textLength="92.4" fill="#dee2e7" font-weight="700">all of shop</text>
+<text x="184.0" y="52.0" textLength="67.2" fill="#dee2e7" font-weight="700">(paused)</text>
+<text x="24.4" y="90.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:24Z</text>
+<text x="200.8" y="90.0" textLength="33.6" fill="#dee2e7">db-1</text>
+<text x="276.4" y="90.0" textLength="403.2" fill="#dee2e7">| database system is ready to accept connections</text>
+<text x="24.4" y="109.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:26Z</text>
+<text x="200.8" y="109.0" textLength="42.0" fill="#dee2e7">web-1</text>
+<text x="276.4" y="109.0" textLength="159.6" fill="#dee2e7">| GET /cart 200 9ms</text>
+<text x="24.4" y="128.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:28Z</text>
+<text x="200.8" y="128.0" textLength="42.0" fill="#dee2e7">api-1</text>
+<text x="276.4" y="128.0" textLength="168.0" fill="#dee2e7">| order 1041 created</text>
+<text x="24.4" y="147.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:30Z</text>
+<text x="200.8" y="147.0" textLength="344.4" fill="#dee2e7">worker-1 | sending receipt for order 1041</text>
+<text x="24.4" y="166.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:32Z</text>
+<text x="200.8" y="166.0" textLength="84.0" fill="#dee2e7">worker-1 |</text>
+<rect x="293.2" y="152.0" width="42.0" height="19" fill="#dee2e7"/>
+<text x="293.2" y="166.0" textLength="42.0" fill="#0f1216">error</text>
+<text x="335.2" y="166.0" textLength="403.2" fill="#dee2e7">: mail server did not answer, trying again in 5s</text>
+<text x="24.4" y="185.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:34Z</text>
+<text x="200.8" y="185.0" textLength="42.0" fill="#dee2e7">api-1</text>
+<text x="276.4" y="185.0" textLength="218.4" fill="#dee2e7">| GET /orders/1041 200 7ms</text>
+<text x="24.4" y="204.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:36Z</text>
+<text x="200.8" y="204.0" textLength="33.6" fill="#dee2e7">db-1</text>
+<text x="276.4" y="204.0" textLength="327.6" fill="#dee2e7">| checkpoint complete: wrote 42 buffers</text>
+<text x="24.4" y="223.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:38Z</text>
+<text x="200.8" y="223.0" textLength="42.0" fill="#dee2e7">web-1</text>
+<text x="276.4" y="223.0" textLength="201.6" fill="#dee2e7">| GET /checkout 200 15ms</text>
+<text x="24.4" y="242.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:40Z</text>
+<text x="200.8" y="242.0" textLength="319.2" fill="#dee2e7">worker-1 | receipt for order 1041 sent</text>
+<text x="24.4" y="261.0" textLength="168.0" fill="#8f9398">2027-01-01 14:07:42Z</text>
+<text x="200.8" y="261.0" textLength="42.0" fill="#dee2e7">api-1</text>
+<text x="276.4" y="261.0" textLength="8.4" fill="#dee2e7">|</text>
+<rect x="293.2" y="247.0" width="42.0" height="19" fill="#e8605b"/>
+<text x="293.2" y="261.0" textLength="42.0" fill="#0f1216" font-weight="700">error</text>
+<text x="335.2" y="261.0" textLength="252.0" fill="#dee2e7">: card declined for order 1042</text>
+<text x="24.4" y="337.0" textLength="184.8" fill="#7ccd8e">Line 2 of 2 with error</text>
+<text x="32.8" y="356.0" textLength="8.4" fill="#e8605b" font-weight="700">n</text>
+<text x="49.6" y="356.0" textLength="42.0" fill="#9a9fa6">older</text>
+<text x="108.4" y="356.0" textLength="8.4" fill="#e8605b" font-weight="700">N</text>
+<text x="125.2" y="356.0" textLength="42.0" fill="#9a9fa6">newer</text>
+<text x="184.0" y="356.0" textLength="8.4" fill="#e8605b" font-weight="700">/</text>
+<text x="200.8" y="356.0" textLength="33.6" fill="#9a9fa6">find</text>
+<text x="251.2" y="356.0" textLength="8.4" fill="#e8605b" font-weight="700">f</text>
+<text x="268.0" y="356.0" textLength="50.4" fill="#9a9fa6">filter</text>
+<text x="335.2" y="356.0" textLength="25.2" fill="#e8605b" font-weight="700">end</text>
+<text x="368.8" y="356.0" textLength="50.4" fill="#9a9fa6">follow</text>
+<text x="436.0" y="356.0" textLength="8.4" fill="#e8605b" font-weight="700">c</text>
+<text x="452.8" y="356.0" textLength="33.6" fill="#9a9fa6">copy</text>
+<text x="503.2" y="356.0" textLength="25.2" fill="#e8605b" font-weight="700">esc</text>
+<text x="536.8" y="356.0" textLength="84.0" fill="#9a9fa6">end search</text>
+<text x="637.6" y="356.0" textLength="8.4" fill="#e8605b" font-weight="700">?</text>
+<text x="654.4" y="356.0" textLength="33.6" fill="#9a9fa6">keys</text>
+<text x="704.8" y="356.0" textLength="8.4" fill="#e8605b" font-weight="700">q</text>
+<text x="721.6" y="356.0" textLength="33.6" fill="#9a9fa6">quit</text>
+</g>
+</svg>

@@ -92,6 +92,8 @@ project keys also need Docker Compose, which it installs too. They work without 
 compose file and follow its start order. As with `docker compose`, starting or restarting a project
 also runs its finished one-off containers again.
 
+![The logs of a whole project with their times, in a search for the word error](logs.svg)
+
 Under WSL, `o` and `c` use Windows' own `explorer.exe` and `clip.exe`. On a Linux desktop, `o` uses
 `xdg-open`, and `c` uses `wl-copy` (from `wl-clipboard`) on Wayland, or `xclip` or `xsel` on X11.
 Without a desktop, the note for `o` shows the address to open yourself.
