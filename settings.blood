@@ -1,0 +1,61 @@
+/// What bdock remembers between two runs.
+namespace bdock
+
+/// The choices that are kept. A filter or a search is not: one left on would hide containers later.
+@derive(Copy, Eq)
+pub struct Settings {
+    pub sort: Sort = .Project
+    pub wrap: bool = false
+    pub times: bool = false
+}
+
+/// The settings file, for these values of XDG_CONFIG_HOME and HOME, or "" when there is no place for it.
+pub fn settings_path(config: str, home: str) -> str {
+    if config.starts_with("/") { return std.path.join(config, "bdock/settings.json") }
+    if home.starts_with("/") { return std.path.join(home, ".config/bdock/settings.json") }
+    ""
+}
+
+pub fn settings_text(k: Settings) -> str {
+    let sort = match k.sort { .Project => "project", .Cpu => "cpu", .Memory => "memory", .Status => "status" }
+    "{\"sort\": \"$sort\", \"wrap\": ${k.wrap}, \"times\": ${k.times}}"
+}
+
+/// The settings in `text`. What is missing or makes no sense stays as usual: a broken file must never
+/// keep bdock from starting.
+pub fn settings_from(text: str) -> Settings {
+    let k = Settings {}
+    let v = std.json.Value.parse_bytes(std.bytes.of_str(text)) catch { _ => return k }
+    k.sort = match bdock.docker.text_at(v, "sort") { "cpu" => .Cpu, "memory" => .Memory, "status" => .Status, _ => .Project }
+    k.wrap = bdock.docker.flag_at(v, "wrap", false)
+    k.times = bdock.docker.flag_at(v, "times", false)
+    k
+}
+
+fn read_settings(place: str) -> Settings needs { std.sys.Fs } {
+    if place.is_empty() { return Settings {} }
+    settings_from((try std.sys.Fs.read_text(place)).ok() ?? "")
+}
+
+/// Starts with settings `k`.
+fn use_settings(mut s: State, k: Settings) {
+    s.sort = k.sort
+    s.log_wrap = k.wrap
+    s.log_stamps = k.times
+    s.kept = k
+}
+
+/// Writes the settings to `place` if a key just changed them. If that fails it says so once and goes on.
+fn keep_settings(mut s: State, place: str) needs { std.sys.Fs } {
+    let now = Settings { sort: s.sort, wrap: s.log_wrap, times: s.log_stamps }
+    if now == s.kept { return }
+    s.kept = now
+    if place.is_empty() { return }
+    let wrote: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(place)?)?
+        // Writing replaces the file, so follow a link first: some people keep their settings elsewhere.
+        let real = (try std.sys.Fs.resolve(place)).ok() ?? place.clone()
+        std.sys.Fs.write(real, text_bytes([settings_text(now)]))?
+    }
+    if wrote is .None { say(mut s, "Could not save this choice for next time in $place", true) }
+}

@@ -37,7 +37,8 @@ from the [latest release](https://github.com/lilre11/bdock/releases/latest) and 
 
 Type `bdock` to open the app, or `bdock ls` to print the containers and exit. `bdock ls` writes one
 line per container with tab-separated fields: name, image, status, ports and Compose project (empty
-when there is none). `bdock doctor` checks your setup and says how to fix what is wrong.
+when there is none). `bdock ls --json` prints them as a JSON array instead, with each container's id and
+state too. `bdock doctor` checks your setup and says how to fix what is wrong.
 `bdock --version` prints the version, and running `setup.sh` again updates it.
 
 Containers that `docker compose` started are grouped by project, A to Z, with the project's name in
@@ -74,12 +75,13 @@ commands, which often hold passwords.
 | `/` | Find containers by name, image or project. The list narrows as you type; Enter keeps it that way and Esc shows all again |
 | `f` | Show only running containers, then only stopped ones, then all |
 | `b` | Sort containers by CPU, then memory, then status, then back to project |
-| Enter | Follow its logs. Up and Down scroll, Left and Right show long lines, End follows again |
-| `/` | In the logs, find text in the last 500 lines. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search |
+| Enter | Follow its logs, from the last 500 lines on. Up and Down scroll, Left and Right show long lines, End follows again. Going up at the top loads 500 older lines each time, up to 5,000 |
+| `/` | In the logs, find text in the lines loaded so far. Then `n` goes to older lines with it, `N` to newer ones, and Esc ends the search. When no older line has it, `n` loads more |
 | `f` | In the logs, after a search, show only the lines with that text. New ones keep arriving. `f` again or Esc shows all lines |
 | `w` | In the logs, wrap long lines onto the next rows, or cut them off again |
 | `t` | In the logs, show or hide the time of each line, in UTC |
-| `c` | In the logs, copy the last 500 lines to the clipboard, not only those on the screen. After `f` it copies only the lines with the text, and after `t` each with its time |
+| `c` | In the logs, copy the lines loaded so far to the clipboard, not only those on the screen. After `f` it copies only the lines with the text, and after `t` each with its time |
+| `s` | In the logs, save the same lines to a new file in the folder you started bdock in. Only you can read it, because logs can hold secrets |
 | `d` | Show disk use, and the volumes no container uses; `i` shows such images instead, `n` such networks and `v` the volumes again. Then `p` cleans up and Del removes the chosen volume, image or network, each after asking |
 | `?` | Show the keys of the current screen |
 | Esc, `q` | Go back, quit |
@@ -89,6 +91,8 @@ as bdock. If the shell could not open, the note at the bottom says so with docke
 project keys also need Docker Compose, which it installs too. They work without the
 compose file and follow its start order. As with `docker compose`, starting or restarting a project
 also runs its finished one-off containers again.
+
+![The logs of a whole project with their times, in a search for the word error](logs.svg)
 
 Under WSL, `o` and `c` use Windows' own `explorer.exe` and `clip.exe`. On a Linux desktop, `o` uses
 `xdg-open`, and `c` uses `wl-copy` (from `wl-clipboard`) on Wayland, or `xclip` or `xsel` on X11.
@@ -101,6 +105,9 @@ without the `docker` command. `D` keeps their network.
 If something doesn't work, run `bdock doctor`. It checks systemd, Docker and your permission to use it,
 Docker Desktop, the `docker` command and Compose, and changes nothing. It exits with 1 if something
 keeps bdock from working. When you report a problem, please include what it prints.
+
+bdock remembers the order of the list and whether logs are wrapped and show times, in
+`~/.config/bdock/settings.json`. Delete that file to start afresh.
 
 Set `BDOCK_SOCKET` to use a socket other than `/var/run/docker.sock`.
 
@@ -134,6 +141,8 @@ Pushing a version tag, such as `v0.6.0`, makes GitHub run it and draft a release
 | --- | --- |
 | `docker.blood` | The Docker client: HTTP over a Unix socket, and reading the replies |
 | `main.blood` | The app: screens, keys and background tasks |
+| `logs.blood` | The log screen |
+| `settings.blood` | What bdock remembers between two runs |
 | `doctor.blood` | The checks of `bdock doctor` |
 | `*_tests.blood` | Tests. They need no Docker |
 
